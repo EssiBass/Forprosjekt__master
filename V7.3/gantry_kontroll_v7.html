@@ -1,0 +1,3677 @@
+<!DOCTYPE html>
+<html lang="nb">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gantry-styring V7</title>
+<!--
+  Styring av XYZ-gantryen fra PC-en. Åpne filen i Chrome eller Edge, og bruk
+  sammen med Arduino-koden gantry_v7.ino. Seriell monitor i Arduino IDE må
+  være lukket, ellers er porten opptatt.
+
+  Manuell kjøring: piltastene = X og Y, U/D = Z opp/ned, 1–5 = fart,
+  mellomrom/Esc = stopp (pause når et program kjører).
+
+  Program 1 kjører spinneren over hele området i striper. Program 2 kjører
+  innom ugresspunktene og går rundt kulturplantene. Siden regner ut ruten og
+  sender den til Arduinoen som rette linjer. Tiden for hver kjøring lagres i
+  kjøreloggen.
+
+  Vibrasjoner: målingene fra GY-521 (1000 per sekund) eller GY-85 (800 per sekund) tas opp mens programmet
+  kjører, eller når du trykker Start opptak, og lagres som CSV der du velger.
+  Kolonner: tid_s, klokkeslett, ax_g, ay_g, az_g, x_mm, y_mm, z_mm, x_steg,
+  y_steg, z_steg, modus, fase, nr, fart_prosent, motorer_pa.
+  Klokkeslettet er PC-ens klokke, så filen kan stilles sammen med multimeterloggen.
+
+  Støy på USB-kabelen: alle kommandoer og svar har kontrollsum. Ødelagte linjer
+  forkastes og sendes på nytt, så et program stopper ikke av den grunn. Siden
+  krever gantry_v7.ino versjon 8.
+-->
+<style>
+  :root {
+    --stone: #E7EAE3;
+    --panel: #F6F7F3;
+    --paper: #FFFFFF;
+    --ink: #1D2A23;
+    --muted: #5D6A61;
+    --line: #C9CFC6;
+    --ready: #2E7A4C;
+    --motion: #E3A21A;
+    --motion-edge: #B5800F;
+    --stop: #C23A2E;
+    --stop-edge: #962A20;
+    --weed: #C23A2E;
+    --crop: #2E7A4C;
+    --display: "Bahnschrift", "DIN Alternate", "Avenir Next Condensed", "Arial Narrow", sans-serif;
+    --text: "Bahnschrift", "Avenir Next", "Segoe UI", system-ui, sans-serif;
+    --key: 76px;
+  }
+
+  * { box-sizing: border-box; }
+  html { background: var(--stone); color: var(--ink); }
+  body { margin: 0; font: 16px/1.5 var(--text); }
+  .page { max-width: 1120px; margin: 0 auto; padding: 32px 24px 48px; }
+
+  /* Topp: tittel og tilkobling */
+  .top {
+    display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between;
+    gap: 16px 32px; margin-bottom: 24px;
+  }
+  h1 { margin: 0; font: 600 36px/1.1 var(--display); }
+  .lead { margin: 6px 0 0; color: var(--muted); }
+  .conn { display: flex; align-items: center; gap: 16px; }
+
+  .status { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; color: var(--muted); }
+  .status::before {
+    content: ""; width: 10px; height: 10px; border-radius: 50%; flex: none;
+    background: var(--line); box-shadow: inset 0 0 0 1px rgba(29, 42, 35, .25);
+  }
+  .status[data-state="waiting"]::before { background: var(--muted); }
+  .status[data-state="ready"] { color: var(--ready); }
+  .status[data-state="ready"]::before { background: var(--ready); box-shadow: none; }
+  .status[data-state="error"], .status[data-state="rec"] { color: var(--stop); }
+  .status[data-state="error"]::before, .status[data-state="rec"]::before { background: var(--stop); box-shadow: none; }
+  .status[data-state="busy"] { color: var(--ink); }
+  .status[data-state="busy"]::before { background: var(--motion); box-shadow: none; }
+
+  button { font: inherit; color: inherit; cursor: pointer; }
+  button:focus-visible, select:focus-visible, summary:focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; }
+  button:disabled { cursor: not-allowed; }
+
+  .btn {
+    padding: 8px 16px; border: 1px solid var(--ink); border-radius: 6px;
+    background: var(--panel); font-weight: 600;
+  }
+  .btn.primary { background: var(--ink); color: var(--panel); }
+  .btn.danger { background: var(--stop); border-color: var(--stop-edge); color: #fff; }
+  .btn.big { padding: 12px 22px; font-size: 17px; }
+  .btn:disabled { opacity: .45; }
+  .btn.attention { box-shadow: 0 0 0 3px var(--motion); }
+
+  .note {
+    margin: 0 0 16px; padding: 10px 14px; border-left: 4px solid var(--motion);
+    background: var(--panel);
+  }
+  .note.alert { border-left-color: var(--stop); }
+
+  h2 { margin: 0 0 8px; font: 600 18px/1.3 var(--display); }
+  h3 { margin: 0; font: 600 15px/1.3 var(--display); }
+  .hint { margin: 12px 0 0; font-size: 14px; color: var(--muted); max-width: 34ch; }
+  .hint.wide { max-width: 72ch; }
+
+  /* Styrepanelet */
+  .console {
+    display: grid; grid-template-columns: auto 1fr; gap: 32px 56px; align-items: start;
+    padding: 28px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+  }
+
+  /* Tastene: speiler tastaturet og lyser gult når aksen får beskjed om å gå */
+  .pad { display: flex; align-items: flex-end; gap: 28px; }
+  .arrows {
+    display: grid; gap: 8px;
+    grid-template-columns: repeat(3, var(--key));
+    grid-template-areas: ". up ." "left down right";
+  }
+  .zkeys { display: grid; gap: 8px; }
+  .key {
+    width: var(--key); height: var(--key); padding: 0;
+    display: grid; place-content: center; justify-items: center; gap: 4px;
+    background: var(--stone); border: 1px solid var(--line); border-bottom-width: 4px; border-radius: 10px;
+    font: 600 30px/1 var(--display); color: var(--ink);
+    touch-action: none; user-select: none; -webkit-user-select: none;
+  }
+  .key small { font: 500 13px/1 var(--text); color: var(--muted); }
+  .key.pressed { border-color: var(--ink); }
+  .key.on {
+    background: var(--motion); border-color: var(--motion-edge);
+    border-bottom-width: 2px; transform: translateY(2px);
+  }
+  .key.on small { color: var(--ink); }
+  .key:disabled { opacity: .45; }
+
+  .speed { margin-top: 28px; }
+  .speed-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
+  .levels { display: flex; gap: 6px; }
+  .level {
+    width: 48px; height: 40px; border: 1px solid var(--line); border-radius: 6px;
+    background: var(--stone); font: 600 18px/1 var(--display);
+  }
+  .level[aria-checked="true"] { background: var(--ink); border-color: var(--ink); color: var(--panel); }
+
+  /* Posisjon */
+  .readout { display: grid; gap: 14px; margin: 0; }
+  .axis {
+    display: grid; grid-template-columns: 32px 1fr; align-items: center;
+    padding-left: 12px; border-left: 4px solid transparent;
+  }
+  .axis.moving { border-left-color: var(--motion); }
+  .axis dt { font: 600 24px/1 var(--display); color: var(--muted); }
+  .axis dd { margin: 0; display: flex; align-items: center; gap: 12px; }
+  .num {
+    min-width: 7ch; text-align: right;
+    font: 600 48px/1 var(--display); font-variant-numeric: tabular-nums;
+  }
+  .meta { display: flex; flex-direction: column; font-size: 14px; line-height: 1.25; color: var(--muted); }
+  .meta .off { color: var(--stop); }
+  .zero-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-top: 18px; }
+  .zero-row .hint { margin: 0; max-width: 40ch; }
+
+  /* Stopp */
+  .stop {
+    width: 100%; margin-top: 20px; padding: 16px 20px;
+    display: flex; align-items: baseline; justify-content: center; gap: 12px;
+    background: var(--stop); color: #fff; border: 0; border-bottom: 4px solid var(--stop-edge); border-radius: 10px;
+    font: 600 26px/1.1 var(--display);
+  }
+  .stop small { font: 400 16px/1 var(--text); }
+  .stop:disabled { background: var(--line); border-bottom-color: #B4BBB1; color: var(--muted); }
+
+  /* Felles for seksjonene */
+  .section {
+    margin-top: 28px; padding: 24px 28px 28px;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+  }
+  .sec-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 24px; margin-bottom: 18px; }
+  .sec-head h2 { margin: 0; }
+
+  /* Skjemaer */
+  fieldset.group { border: 0; padding: 0; margin: 0 0 20px; min-width: 0; }
+  legend { padding: 0; margin-bottom: 8px; font: 600 15px/1.3 var(--display); }
+  .fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; align-items: end; }
+  .field { display: flex; flex-direction: column; gap: 4px; font-size: 14px; color: var(--muted); }
+  .input {
+    display: flex; align-items: center; min-width: 0;
+    border: 1px solid var(--line); border-radius: 6px; background: var(--paper);
+  }
+  .input:focus-within { outline: 3px solid var(--ink); outline-offset: 1px; }
+  .input.invalid { border-color: var(--stop); box-shadow: inset 0 0 0 1px var(--stop); }
+  .input input {
+    width: 100%; min-width: 0; padding: 7px 8px; border: 0; background: transparent; outline: none;
+    font: 600 17px/1.2 var(--text); color: var(--ink); font-variant-numeric: tabular-nums;
+  }
+  .input .unit { padding-right: 8px; font-size: 14px; color: var(--muted); }
+  .input.pct { width: 96px; }
+  .choice { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 15px; }
+  .choice label, .check { display: inline-flex; align-items: center; gap: 7px; font-size: 15px; }
+  .check { margin-top: 10px; }
+  input[type="radio"], input[type="checkbox"] { width: 17px; height: 17px; accent-color: var(--ink); margin: 0; }
+  select {
+    padding: 7px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--paper);
+    font: inherit; color: var(--ink);
+  }
+  .sub { margin: 10px 0 6px; font-size: 14px; color: var(--muted); }
+
+  /* Program */
+  .tabs { display: flex; border: 1px solid var(--ink); border-radius: 8px; overflow: hidden; }
+  .tab { padding: 8px 16px; border: 0; background: var(--panel); font-weight: 600; }
+  .tab + .tab { border-left: 1px solid var(--ink); }
+  .tab[aria-selected="true"] { background: var(--ink); color: var(--panel); }
+  .tab:disabled { opacity: .55; }
+  .prog-grid { display: grid; grid-template-columns: minmax(300px, 390px) minmax(0, 1fr); gap: 28px 36px; align-items: start; }
+  .points-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; margin: 18px 0 6px; }
+  .points-head h3 { display: flex; align-items: center; gap: 8px; }
+  .mark { display: inline-block; width: 14px; height: 14px; flex: none; }
+  .mark.weed { background:
+      linear-gradient(45deg, transparent 42%, var(--weed) 42% 58%, transparent 58%),
+      linear-gradient(-45deg, transparent 42%, var(--weed) 42% 58%, transparent 58%); }
+  .mark.crop { border-radius: 50%; background: var(--crop); }
+  .small-btns { display: flex; flex-wrap: wrap; gap: 6px; }
+  .small-btns .btn { padding: 4px 10px; font-size: 14px; }
+  .pts { width: 100%; border-collapse: collapse; font-size: 14px; }
+  .pts th { padding: 4px 6px; border-bottom: 1px solid var(--line); text-align: left; font-weight: 600; color: var(--muted); }
+  .pts td { padding: 3px 6px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  .pts td.nr { width: 2.5em; font-variant-numeric: tabular-nums; color: var(--muted); }
+  .pts td.state { font-size: 13px; color: var(--muted); }
+  .pts tr.bad td.state { color: var(--stop); }
+  .pts .input { width: 92px; }
+  .pts .input input { padding: 4px 6px; font-size: 15px; }
+  .pts .empty td { padding: 8px 6px; color: var(--muted); }
+  .icon-btn { padding: 2px 8px; border: 0; background: none; color: var(--muted); font-size: 20px; line-height: 1; border-radius: 4px; }
+  .icon-btn:hover { color: var(--stop); background: var(--stone); }
+  .setup-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+  .setup-row .btn { padding: 6px 12px; font-size: 14px; }
+
+  .map-wrap { position: relative; }
+  #map { display: block; width: 100%; height: 420px; border-radius: 8px; background: var(--stone); cursor: crosshair; touch-action: none; }
+  #map.no-add { cursor: default; }
+  .map-tip {
+    position: absolute; pointer-events: none; padding: 4px 8px; border-radius: 6px;
+    background: var(--ink); color: var(--panel); font-size: 13px; white-space: nowrap; font-variant-numeric: tabular-nums;
+  }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 10px 0 0; padding: 0; list-style: none; font-size: 13px; color: var(--muted); }
+  .legend li { display: inline-flex; align-items: center; gap: 6px; }
+  .legend .line { width: 20px; height: 0; border-top: 2px solid var(--ink); }
+  .legend .swath { width: 20px; height: 10px; border-radius: 5px; background: rgba(227, 162, 26, .38); }
+  .legend .zone { width: 14px; height: 14px; border-radius: 50%; border: 1.5px dashed var(--crop); background: rgba(46, 122, 76, .10); }
+  .legend .head { width: 14px; height: 14px; border-radius: 50%; border: 2px solid var(--ink); background: var(--motion); }
+  .plan-sum { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px 16px; margin: 16px 0 0; }
+  .plan-sum dt { font-size: 13px; color: var(--muted); }
+  .plan-sum dd { margin: 0; font: 600 20px/1.2 var(--display); font-variant-numeric: tabular-nums; }
+  .plan-note { margin: 10px 0 0; font-size: 14px; color: var(--muted); }
+  .plan-note.bad { color: var(--stop); }
+
+  .runbar {
+    display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px 32px; align-items: center;
+    margin-top: 24px; padding-top: 22px; border-top: 1px solid var(--line);
+  }
+  .run-buttons { display: flex; flex-wrap: wrap; gap: 10px; }
+  .run-stats { display: grid; grid-template-columns: 1.4fr 1fr 1fr 1.4fr; gap: 8px 24px; max-width: 820px; margin: 0; }
+  .run-stats dt { font-size: 13px; color: var(--muted); }
+  .run-stats dd { margin: 0; font: 600 19px/1.25 var(--display); font-variant-numeric: tabular-nums; }
+  .progress { grid-column: 1 / -1; height: 6px; border-radius: 3px; background: var(--stone); overflow: hidden; }
+  .progress > div { width: 0; height: 100%; background: var(--motion); }
+  .run-note { grid-column: 1 / -1; margin: 0; font-size: 14px; color: var(--muted); }
+  .run-note.bad { color: var(--stop); }
+
+  /* Vibrasjoner */
+  .live { display: flex; flex-wrap: wrap; gap: 8px 40px; margin: 0 0 12px; }
+  .live div { display: flex; align-items: baseline; gap: 10px; }
+  .live dt { display: flex; align-items: center; gap: 8px; font: 600 18px/1 var(--display); color: var(--muted); }
+  .live dd { margin: 0; color: var(--muted); }
+  .live .val { font: 600 28px/1 var(--display); color: var(--ink); font-variant-numeric: tabular-nums; }
+  .swatch { display: inline-block; width: 16px; height: 4px; border-radius: 2px; }
+  .chart-wrap { position: relative; }
+  #chart { display: block; width: 100%; height: 222px; touch-action: none; }
+  .tip {
+    position: absolute; top: 0; pointer-events: none; padding: 6px 10px;
+    background: var(--ink); color: var(--panel); border-radius: 6px;
+    font-size: 13px; line-height: 1.45; font-variant-numeric: tabular-nums; white-space: nowrap;
+  }
+  .rec-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 16px; margin-top: 18px; }
+  .rec-row label { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; }
+
+  /* Kjørelogg */
+  .table-wrap { overflow-x: auto; }
+  .log-table { width: 100%; border-collapse: collapse; font-size: 14px; font-variant-numeric: tabular-nums; }
+  .log-table th { padding: 6px 8px; border-bottom: 1px solid var(--ink); text-align: left; font-weight: 600; white-space: nowrap; }
+  .log-table td { padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  .log-table td.num-cell { text-align: right; white-space: nowrap; }
+  .log-table td.nowrap { white-space: nowrap; }
+  .log-table td.file { min-width: 16ch; word-break: break-all; }
+  .log-table .empty td { color: var(--muted); }
+  .log-table .bad { color: var(--stop); }
+  .log-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+
+  /* Innstillinger */
+  details.section { padding-top: 20px; padding-bottom: 20px; }
+  details.section summary { cursor: pointer; font: 600 18px/1.3 var(--display); }
+  details.section summary .status { margin-left: 12px; font: 400 14px/1.3 var(--text); vertical-align: middle; }
+  .settings-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 24px 32px; margin-top: 18px; }
+  .settings-grid .fields { grid-template-columns: 1fr; }
+  .derived { font-size: 13px; color: var(--muted); }
+  .en-grid { display: grid; grid-template-columns: auto 1fr; gap: 8px 12px; align-items: center; font-size: 15px; }
+  .wiring { margin: 12px 0 0; padding: 0; list-style: none; font-size: 14px; }
+  .wiring li { display: flex; justify-content: space-between; gap: 12px; padding: 4px 0; border-bottom: 1px solid var(--line); }
+  .wiring b { font-variant-numeric: tabular-nums; }
+
+  /* Meldinger */
+  .messages { margin-top: 32px; }
+  .log { list-style: none; margin: 0; padding: 0; font-size: 14px; max-height: 420px; overflow-y: auto; }
+  .log li { display: flex; gap: 12px; padding: 6px 0; border-top: 1px solid var(--line); }
+  .log time { color: var(--muted); font-variant-numeric: tabular-nums; flex: none; }
+  .log .count { color: var(--muted); font-variant-numeric: tabular-nums; flex: none; margin-left: auto; padding-right: 4px; }
+  .log .empty { color: var(--muted); }
+
+  [hidden] { display: none !important; }
+
+  @media (max-width: 960px) {
+    .prog-grid, .settings-grid { grid-template-columns: 1fr; }
+    .runbar { grid-template-columns: 1fr; }
+    .run-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 720px) {
+    .console { grid-template-columns: 1fr; padding: 20px; }
+    .section { padding: 20px; }
+    .num { font-size: 40px; }
+    .plan-sum { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 480px) {
+    :root { --key: 62px; }
+    .page { padding: 24px 16px 40px; }
+    .console { padding: 16px; }
+    .pad { gap: 16px; }
+    .key { font-size: 26px; }
+    .fields { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 340px) {
+    :root { --key: 54px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .key.on { transform: none; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="top">
+    <div>
+      <h1>Gantry-styring</h1>
+      <p class="lead">Kjør X og Y med piltastene og Z med U og D, eller kjør et program.</p>
+    </div>
+    <div class="conn">
+      <span class="status" id="status" data-state="idle" role="status">Ikke tilkoblet</span>
+      <button class="btn primary" id="connect" type="button">Koble til Arduino</button>
+    </div>
+  </header>
+
+  <p class="note" id="focus-note" hidden>Tastaturet er satt på pause fordi vinduet ikke er aktivt. Klikk på siden for å fortsette.</p>
+  <p class="note alert" id="mech-note" hidden>Sjekk mm per omdreining under <a href="#settings" id="mech-link">Innstillinger</a> og trykk «Bekreft verdiene» før du kjører et program.</p>
+
+  <main>
+  <section class="console" aria-label="Manuell kjøring">
+    <div>
+      <div class="pad">
+        <div class="arrows">
+          <button class="key" type="button" tabindex="-1" data-code="ArrowUp" style="grid-area: up" aria-label="Y pluss, pil opp">↑<small>Y+</small></button>
+          <button class="key" type="button" tabindex="-1" data-code="ArrowLeft" style="grid-area: left" aria-label="X minus, pil venstre">←<small>X−</small></button>
+          <button class="key" type="button" tabindex="-1" data-code="ArrowDown" style="grid-area: down" aria-label="Y minus, pil ned">↓<small>Y−</small></button>
+          <button class="key" type="button" tabindex="-1" data-code="ArrowRight" style="grid-area: right" aria-label="X pluss, pil høyre">→<small>X+</small></button>
+        </div>
+        <div class="zkeys">
+          <button class="key" type="button" tabindex="-1" data-code="KeyU" aria-label="Z opp, tast U">U<small>Z opp</small></button>
+          <button class="key" type="button" tabindex="-1" data-code="KeyD" aria-label="Z ned, tast D">D<small>Z ned</small></button>
+        </div>
+      </div>
+      <p class="hint" id="jog-hint">Hold inne en tast for å kjøre. Når du slipper, bremser aksen ned og stopper.</p>
+
+      <div class="speed">
+        <h2 id="speed-label">Fart, manuell kjøring</h2>
+        <div class="speed-row">
+          <div class="levels" role="radiogroup" aria-labelledby="speed-label">
+            <button class="level" type="button" role="radio" data-level="1" aria-checked="false">1</button>
+            <button class="level" type="button" role="radio" data-level="2" aria-checked="true">2</button>
+            <button class="level" type="button" role="radio" data-level="3" aria-checked="false">3</button>
+            <button class="level" type="button" role="radio" data-level="4" aria-checked="false">4</button>
+            <button class="level" type="button" role="radio" data-level="5" aria-checked="false">5</button>
+          </div>
+          <span class="input pct"><input id="jog-pct" type="number" min="1" max="100" step="1" aria-label="Fart i prosent av toppfarten"><span class="unit">%</span></span>
+        </div>
+        <p class="hint">Av toppfarten. Tastene 1–5 gir 20, 40, 60, 80 og 100 %.</p>
+      </div>
+    </div>
+
+    <section aria-label="Posisjon">
+      <dl class="readout">
+        <div class="axis" id="axis-x">
+          <dt>X</dt>
+          <dd><span class="num" id="pos-x">–</span><span class="meta"><span>mm</span><span id="steps-x"></span><span id="en-x"></span></span></dd>
+        </div>
+        <div class="axis" id="axis-y">
+          <dt>Y</dt>
+          <dd><span class="num" id="pos-y">–</span><span class="meta"><span>mm</span><span id="steps-y"></span><span id="en-y"></span></span></dd>
+        </div>
+        <div class="axis" id="axis-z">
+          <dt>Z</dt>
+          <dd><span class="num" id="pos-z">–</span><span class="meta"><span>mm</span><span id="steps-z"></span><span id="en-z"></span></span></dd>
+        </div>
+      </dl>
+      <div class="zero-row">
+        <button class="btn" id="zero" type="button" disabled>Nullstill her</button>
+        <p class="hint" id="zero-note">Kjør spinneren til startpunktet med Z i kjørehøyde, og trykk Nullstill her.</p>
+      </div>
+    </section>
+  </section>
+
+  <button class="stop" id="stop" type="button" disabled>Stopp <small>mellomrom eller Esc</small></button>
+
+  <section class="section" aria-labelledby="prog-title">
+    <div class="sec-head">
+      <h2 id="prog-title">Program</h2>
+      <div class="tabs" role="tablist" aria-label="Velg program">
+        <button class="tab" type="button" role="tab" id="tab-p1" aria-selected="true" aria-controls="p1-panel">Program 1: Dekk hele området</button>
+        <button class="tab" type="button" role="tab" id="tab-p2" aria-selected="false" aria-controls="p2-panel">Program 2: Ugresspunkter</button>
+      </div>
+    </div>
+
+    <div class="prog-grid">
+      <div>
+        <fieldset class="group">
+          <legend>Område og spinner</legend>
+          <div class="fields">
+            <label class="field">Lengde X<span class="input"><input id="area-x" type="number" min="1" step="1" data-key="area.x"><span class="unit">mm</span></span></label>
+            <label class="field">Lengde Y<span class="input"><input id="area-y" type="number" min="1" step="1" data-key="area.y"><span class="unit">mm</span></span></label>
+            <label class="field">Spinnerdiameter<span class="input"><input id="diameter" type="number" min="1" step="1" data-key="diameter"><span class="unit">mm</span></span></label>
+            <label class="field">Z ned<span class="input"><input id="zdown" type="number" min="0" step="0.5" data-key="zDown"><span class="unit">mm</span></span></label>
+            <label class="field">Fart<span class="input"><input id="prog-speed" type="number" min="1" max="100" step="1" data-key="speed"><span class="unit">%</span></span></label>
+          </div>
+          <p class="hint wide">Området regnes fra nullpunktet i retning X+ og Y+. Z ned er hvor langt spinneren senkes fra kjørehøyden. Fart er prosent av toppfarten til hver akse.</p>
+        </fieldset>
+
+        <div id="p1-panel" role="tabpanel" aria-labelledby="tab-p1">
+          <fieldset class="group">
+            <legend>Kjøremønster</legend>
+            <p class="sub">Stripene går langs</p>
+            <div class="choice">
+              <label><input type="radio" name="p1-dir" value="y"> Y-aksen</label>
+              <label><input type="radio" name="p1-dir" value="x"> X-aksen</label>
+            </div>
+            <div class="fields" style="margin-top: 12px">
+              <label class="field">Overlapp mellom stripene<span class="input"><input id="overlap" type="number" min="0" max="90" step="1" data-key="p1.overlap"><span class="unit">%</span></span></label>
+            </div>
+            <label class="check"><input type="checkbox" id="p1-inside"> Hold hele spinneren innenfor området i enden av stripene</label>
+            <p class="hint wide" id="p1-explain"></p>
+          </fieldset>
+        </div>
+
+        <div id="p2-panel" role="tabpanel" aria-labelledby="tab-p2" hidden>
+          <fieldset class="group">
+            <legend>Ved hvert ugresspunkt</legend>
+            <div class="fields">
+              <label class="field">Tid nede<span class="input"><input id="dwell" type="number" min="0" step="0.1" data-key="p2.dwell"><span class="unit">s</span></span></label>
+              <label class="field">Ekstra avstand til kulturplanter<span class="input"><input id="margin" type="number" min="0" step="1" data-key="p2.margin"><span class="unit">mm</span></span></label>
+            </div>
+            <p class="sub">Rekkefølge</p>
+            <div class="choice">
+              <label><input type="radio" name="p2-order" value="short"> Korteste rute</label>
+              <label><input type="radio" name="p2-order" value="list"> Slik de står i listen</label>
+            </div>
+          </fieldset>
+
+          <div class="points-head">
+            <h3><span class="mark weed" aria-hidden="true"></span>Ugress</h3>
+            <div class="small-btns">
+              <button class="btn" id="weed-add" type="button">Legg til</button>
+              <button class="btn" id="weed-here" type="button" disabled>Legg til der spinneren står</button>
+            </div>
+          </div>
+          <table class="pts" id="weed-table">
+            <thead><tr><th>Nr</th><th>X</th><th>Y</th><th>Status</th><th><span hidden>Fjern</span></th></tr></thead>
+            <tbody></tbody>
+          </table>
+
+          <div class="points-head">
+            <h3><span class="mark crop" aria-hidden="true"></span>Kulturplanter</h3>
+            <div class="small-btns">
+              <button class="btn" id="crop-add" type="button">Legg til</button>
+              <button class="btn" id="crop-here" type="button" disabled>Legg til der spinneren står</button>
+            </div>
+          </div>
+          <table class="pts" id="crop-table">
+            <thead><tr><th>Nr</th><th>X</th><th>Y</th><th>Radius</th><th><span hidden>Fjern</span></th></tr></thead>
+            <tbody></tbody>
+          </table>
+          <div class="fields" style="margin-top: 10px">
+            <label class="field">Radius for nye kulturplanter<span class="input"><input id="crop-radius" type="number" min="0" step="1" data-key="p2.cropRadius"><span class="unit">mm</span></span></label>
+          </div>
+
+          <p class="sub">Klikk i kartet for å legge til</p>
+          <div class="choice">
+            <label><input type="radio" name="click-mode" value="weed"> Ugress</label>
+            <label><input type="radio" name="click-mode" value="crop"> Kulturplante</label>
+            <label><input type="radio" name="click-mode" value="none"> Ingenting</label>
+          </div>
+          <div class="setup-row">
+            <button class="btn" id="points-clear" type="button">Fjern alle punkter</button>
+          </div>
+        </div>
+
+        <div class="setup-row">
+          <button class="btn" id="setup-save" type="button">Lagre oppsett …</button>
+          <button class="btn" id="setup-open" type="button">Åpne oppsett …</button>
+          <input type="file" id="setup-file" accept=".json,application/json" hidden>
+        </div>
+        <p class="hint wide">Oppsettet er området, spinneren, begge programmene og punktene, så samme test kan kjøres igjen senere.</p>
+      </div>
+
+      <div>
+        <div class="map-wrap">
+          <canvas id="map" role="img" aria-label="Kart over området med ruten"></canvas>
+          <div class="map-tip" id="map-tip" hidden></div>
+        </div>
+        <ul class="legend" id="map-legend"></ul>
+        <dl class="plan-sum" id="plan-sum"></dl>
+        <p class="plan-note" id="plan-note"></p>
+      </div>
+    </div>
+
+    <div class="runbar">
+      <div class="run-buttons">
+        <button class="btn primary big" id="run-start" type="button" disabled>Start program 1</button>
+        <button class="btn big" id="run-pause" type="button" disabled>Pause</button>
+        <button class="btn danger big" id="run-abort" type="button" disabled>Avbryt</button>
+        <button class="btn" id="go-home" type="button" disabled>Kjør til nullpunktet</button>
+      </div>
+      <dl class="run-stats">
+        <div><dt>Status</dt><dd id="run-status">Ikke startet</dd></div>
+        <div><dt>Tid</dt><dd id="run-time">–</dd></div>
+        <div><dt>Uten pauser</dt><dd id="run-active">–</dd></div>
+        <div><dt>Fremdrift</dt><dd id="run-progress">–</dd></div>
+      </dl>
+      <div class="progress" aria-hidden="true"><div id="run-bar"></div></div>
+      <p class="run-note" id="run-note"></p>
+    </div>
+  </section>
+
+  <section class="section" aria-labelledby="vib-title">
+    <div class="sec-head">
+      <h2 id="vib-title">Vibrasjoner</h2>
+      <span class="status" id="imu-status" data-state="idle">Akselerometeret er ikke tilkoblet</span>
+    </div>
+    <dl class="live">
+      <div><dt><span class="swatch" style="background: #2a78d6"></span>X</dt><dd><span class="val" id="acc-x">–</span> g</dd></div>
+      <div><dt><span class="swatch" style="background: #eb6834"></span>Y</dt><dd><span class="val" id="acc-y">–</span> g</dd></div>
+      <div><dt><span class="swatch" style="background: #1baf7a"></span>Z</dt><dd><span class="val" id="acc-z">–</span> g</dd></div>
+    </dl>
+    <div class="chart-wrap">
+      <canvas id="chart" role="img" aria-label="Vibrasjon i x, y og z de siste sekundene"></canvas>
+      <div class="tip" id="chart-tip" hidden></div>
+    </div>
+    <p class="hint wide" id="chart-note">Tallene er snittet av siste 0,1 s. Grafen viser de siste 2 sekundene med middelverdien trukket fra, så bare vibrasjonen synes.</p>
+    <label class="check"><input type="checkbox" id="auto-rec"> Ta opp automatisk når et program kjører</label>
+    <div class="rec-row">
+      <button class="btn primary" id="rec" type="button" disabled>Start opptak</button>
+      <button class="btn" id="save-csv" type="button" disabled>Lagre CSV …</button>
+      <button class="btn" id="save-parts" type="button" hidden>Lagre i deler for Excel …</button>
+      <label>Format
+        <select id="csv-format">
+          <option value="std">Komma og punktum (Python, MATLAB)</option>
+          <option value="no">Semikolon og desimalkomma (norsk Excel)</option>
+        </select>
+      </label>
+      <span class="status" id="rec-status" data-state="rec" hidden>Tar opp</span>
+    </div>
+    <p class="hint wide" id="rec-info">Ingen opptak ennå.</p>
+  </section>
+
+  <section class="section" aria-labelledby="runlog-title">
+    <div class="sec-head">
+      <h2 id="runlog-title">Kjørelogg</h2>
+    </div>
+    <div class="table-wrap">
+      <table class="log-table" id="runlog">
+        <thead><tr>
+          <th>Nr</th><th>Program</th><th>Start</th><th>Tid</th><th>Uten pauser</th>
+          <th>Strekning</th><th>Fart</th><th>Motorer</th><th>Resultat</th><th>CSV-fil</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div class="log-actions">
+      <button class="btn" id="runlog-save" type="button">Lagre kjøreloggen som CSV …</button>
+      <button class="btn" id="runlog-clear" type="button">Tøm kjøreloggen</button>
+    </div>
+    <p class="hint wide">Start og slutt er PC-ens klokke, så tidene kan stilles sammen med multimeterloggen.</p>
+  </section>
+
+  <details class="section" id="settings">
+    <summary>Innstillinger <span class="status" id="settings-status" data-state="idle"></span></summary>
+    <div class="settings-grid">
+      <fieldset class="group">
+        <legend>Mm per omdreining</legend>
+        <div class="fields">
+          <label class="field">X, tannreim<span class="input"><input id="mm-x" type="number" min="0.1" step="0.01" data-key="mmPerRev.x"><span class="unit">mm</span></span><span class="derived" id="derived-x"></span></label>
+          <label class="field">Y, ledeskrue<span class="input"><input id="mm-y" type="number" min="0.1" step="0.01" data-key="mmPerRev.y"><span class="unit">mm</span></span><span class="derived" id="derived-y"></span></label>
+          <label class="field">Z, ledeskrue<span class="input"><input id="mm-z" type="number" min="0.1" step="0.01" data-key="mmPerRev.z"><span class="unit">mm</span></span><span class="derived" id="derived-z"></span></label>
+        </div>
+        <p class="hint">Tannreim: antall tenner på tannhjulet × delingen på reimen (GT2 = 2 mm). Ledeskrue: hvor langt mutteren flytter seg på én omdreining.</p>
+        <button class="btn primary" id="mech-confirm" type="button" style="margin-top: 12px">Bekreft verdiene</button>
+      </fieldset>
+
+      <fieldset class="group">
+        <legend>Mål og juster</legend>
+        <div class="fields">
+          <label class="field">Akse
+            <select id="cal-axis">
+              <option value="0">X</option>
+              <option value="1">Y</option>
+              <option value="2">Z</option>
+            </select>
+          </label>
+          <label class="field">Omdreininger<span class="input"><input id="cal-revs" type="number" min="0.5" max="50" step="0.5"></span></label>
+        </div>
+        <div class="small-btns" style="margin-top: 10px">
+          <button class="btn" id="cal-plus" type="button" disabled>Kjør +</button>
+          <button class="btn" id="cal-minus" type="button" disabled>Kjør −</button>
+        </div>
+        <div class="fields" style="margin-top: 12px">
+          <label class="field">Målt avstand<span class="input"><input id="cal-measured" type="number" min="0" step="0.1"><span class="unit">mm</span></span></label>
+        </div>
+        <button class="btn" id="cal-apply" type="button" style="margin-top: 10px">Regn ut mm per omdreining</button>
+        <p class="hint" id="cal-note">Merk av en strek, kjør aksen noen omdreininger, og mål hvor langt den flyttet seg. Aksen kjører med farten for manuell kjøring.</p>
+      </fieldset>
+
+      <fieldset class="group">
+        <legend>Strøm til motorene (enable)</legend>
+        <div class="en-grid">
+          <span>X</span>
+          <select id="en-mode-x" aria-label="Enable for X"><option value="on">Alltid på</option><option value="auto">Av når den står stille</option></select>
+          <span>Y</span>
+          <select id="en-mode-y" aria-label="Enable for Y"><option value="on">Alltid på</option><option value="auto">Av når den står stille</option></select>
+          <span>Z</span>
+          <select id="en-mode-z" aria-label="Enable for Z"><option value="on">Alltid på</option><option value="auto">Av når den står stille</option></select>
+        </div>
+        <div class="fields" style="margin-top: 12px">
+          <label class="field">Stillstand før motoren slås av<span class="input"><input id="en-delay" type="number" min="0" max="600" step="0.1" data-key="enableDelay"><span class="unit">s</span></span></label>
+        </div>
+        <p class="hint">Uten strøm holder ikke motoren igjen. Z kan sige ned, og X kan skyves hvis noe dytter på gantryen.</p>
+        <ul class="wiring">
+          <li><span>EN på X-driveren</span><b>D11</b></li>
+          <li><span>EN på begge Y-driverne</span><b>D12</b></li>
+          <li><span>EN på Z-driveren</span><b>D2</b></li>
+        </ul>
+      </fieldset>
+    </div>
+  </details>
+  </main>
+
+  <section class="messages" aria-labelledby="msg-title">
+    <h2 id="msg-title">Meldinger</h2>
+    <ol class="log" id="log"><li class="empty">Ingen meldinger ennå.</li></ol>
+  </section>
+</div>
+<script>
+"use strict";
+
+// =========================================================================
+//  Konstanter
+// =========================================================================
+
+const BAUD_RATE = 500000;          // må være likt i gantry_v7.ino
+const SERIAL_BUFFER = 1 << 20;     // 1 MB mottaksbuffer: siden kan være opptatt litt uten å miste målinger
+const FIRMWARE_VERSION = 8;        // gantry_v7.ino versjon 8: kommandoer og svar med kontrollsum
+const RESEND_MS = 50;              // kjørekommandoen sendes på nytt så lenge en tast holdes
+const SILENT_LIMIT_MS = 1500;      // så lenge uten posisjon fra Arduinoen før siden varsler
+const HEARTBEAT_MS = 250;          // livstegn til Arduinoen mens et program kjører
+const CONFIRM_MS = 250;            // kommer ikke svar eller bekreftelse på så lang tid, sendes kommandoen på nytt
+const REFRESH_MS = 2000;           // enable og målinger sendes på nytt så ofte, i tilfelle de ble ødelagt
+const BAD_REPORT_MS = 10000;       // høyst én melding om ødelagte linjer så ofte
+const LOG_MAX = 50;                // så mange meldinger vises
+const AXES = ["x", "y", "z"];
+const AXIS_NAME = ["X", "Y", "Z"];
+
+// Tast -> [akse, retning]
+const KEYMAP = {
+  ArrowLeft: ["x", -1], ArrowRight: ["x", 1],
+  ArrowUp: ["y", 1], ArrowDown: ["y", -1],
+  KeyU: ["z", 1], KeyD: ["z", -1],
+};
+const SPEED_KEYS = {
+  Digit1: 1, Digit2: 2, Digit3: 3, Digit4: 4, Digit5: 5,
+  Numpad1: 1, Numpad2: 2, Numpad3: 3, Numpad4: 4, Numpad5: 5,
+};
+const LEVEL_PERCENT = [0, 20, 40, 60, 80, 100];
+
+const encoder = new TextEncoder();
+const fmt0 = new Intl.NumberFormat("nb-NO", { maximumFractionDigits: 0 });
+const fmt1 = new Intl.NumberFormat("nb-NO", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+const fmt2 = new Intl.NumberFormat("nb-NO", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const fmtMax2 = new Intl.NumberFormat("nb-NO", { maximumFractionDigits: 2 });
+const $ = (id) => document.getElementById(id);
+
+// =========================================================================
+//  Innstillinger (lagres i nettleseren mellom hver gang)
+// =========================================================================
+
+const DEFAULTS = {
+  mmPerRev: { x: 40, y: 8, z: 8 },
+  mechConfirmed: false,
+  enable: { x: "on", y: "on", z: "on" },
+  enableDelay: 0.5,
+  area: { x: 600, y: 400 },
+  diameter: 50,
+  zDown: 20,
+  speed: 50,
+  p1: { dir: "y", overlap: 0, inside: false },
+  p2: { dwell: 2, margin: 10, order: "short", cropRadius: 30, click: "weed", weeds: [], crops: [] },
+  program: 1,
+  autoRec: true,
+  csvFormat: "std",
+  jogPct: 40,
+  calRevs: 2,
+};
+const STORE_KEY = "gantry-v7";
+
+function mergeDeep(base, extra) {
+  for (const [k, v] of Object.entries(extra || {})) {
+    if (!(k in base)) continue;
+    if (Array.isArray(base[k])) {
+      if (Array.isArray(v)) base[k] = v;
+    } else if (base[k] && typeof base[k] === "object") {
+      if (v && typeof v === "object") mergeDeep(base[k], v);
+    } else if (typeof v === typeof base[k]) {
+      base[k] = v;
+    }
+  }
+  return base;
+}
+
+function cleanPoints(list, withRadius) {
+  const ok = (v) => typeof v === "number" && Number.isFinite(v);
+  return (Array.isArray(list) ? list : [])
+    .filter((p) => p && ok(p.x) && ok(p.y) && (!withRadius || ok(p.r)))
+    .map((p) => (withRadius ? { x: p.x, y: p.y, r: Math.max(0, p.r) } : { x: p.x, y: p.y }));
+}
+
+function loadSettings() {
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem(STORE_KEY) || "{}") || {}; } catch { saved = {}; }
+  const s = mergeDeep(structuredClone(DEFAULTS), saved);
+  s.p2.weeds = cleanPoints(s.p2.weeds, false);
+  s.p2.crops = cleanPoints(s.p2.crops, true);
+  return s;
+}
+
+const settings = loadSettings();
+let saveTimer = null;
+function saveSettings() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    try { localStorage.setItem(STORE_KEY, JSON.stringify(settings)); } catch { /* lagring er ikke tilgjengelig */ }
+  }, 300);
+}
+
+function getKey(path) {
+  return path.split(".").reduce((o, k) => o[k], settings);
+}
+function setKey(path, value) {
+  const keys = path.split(".");
+  const last = keys.pop();
+  keys.reduce((o, k) => o[k], settings)[last] = value;
+  saveSettings();
+}
+
+// =========================================================================
+//  Tilstand
+// =========================================================================
+
+const state = {
+  held: new Set(),          // taster som holdes inne på tastaturet
+  pointerHeld: new Set(),   // taster som holdes inne med mus eller finger
+  port: null, reader: null, writer: null, readDone: null,
+  connected: false, ready: false, silent: false,
+  stepsPerRev: 1600, fwVersion: 0, queueSize: 4,
+  axMax: [4800, 4800, 3200], axAcc: [12800, 12800, 9600],   // steg/s og steg/s², oppdateres fra AX-linjen
+  resendTimer: null, readyTimer: null, lastReportAt: 0, lastHeartbeat: 0,
+  pos: [0, 0, 0], havePos: false, fwState: "I", enMask: 7, fwHold: false, fwStopping: false,
+  zeroed: false, zeroedAt: 0, zeroPending: null, lastRefresh: 0,
+  badLines: 0, badReported: 0, badReportedAt: -Infinity,   // linjer fra Arduinoen med feil kontrollsum
+};
+
+// =========================================================================
+//  Enheter: steg <-> mm
+// =========================================================================
+
+function stepsPerMm(k) { return state.stepsPerRev / settings.mmPerRev[AXES[k]]; }
+function stepsToMm(p) { return p.map((s, k) => s / stepsPerMm(k)); }
+function mmToSteps(m) { return m.map((v, k) => Math.round(v * stepsPerMm(k))); }
+function posMm() { return stepsToMm(state.pos); }
+// Toppfart [mm/s] og akselerasjon [mm/s²] for hver akse
+function limitsMm() {
+  return [0, 1, 2].map((k) => ({ v: state.axMax[k] / stepsPerMm(k), a: state.axAcc[k] / stepsPerMm(k) }));
+}
+function mechOk() {
+  return AXES.every((a) => settings.mmPerRev[a] > 0) && settings.mechConfirmed;
+}
+
+// =========================================================================
+//  Tekst og tall
+// =========================================================================
+
+function pad(n, w = 2) { return String(n).padStart(w, "0"); }
+
+function clockText(ms, withMs = true) {
+  const d = new Date(ms);
+  const s = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  return withMs ? `${s}.${pad(d.getMilliseconds(), 3)}` : s;
+}
+
+// Varighet som 4:05,3 eller 1:04:05
+function durationText(ms, decimals = 1) {
+  if (!Number.isFinite(ms) || ms < 0) return "–";
+  const total = ms / 1000;
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return `${h}:${pad(m)}:${pad(Math.floor(s))}`;
+  const sec = decimals ? fmt1.format(Math.floor(s * 10) / 10) : String(Math.floor(s));
+  return `${m}:${Math.floor(s) < 10 ? "0" : ""}${sec}`;
+}
+
+function lengthText(mm) {
+  if (!Number.isFinite(mm)) return "–";
+  return mm >= 1000 ? `${fmt2.format(mm / 1000)} m` : `${fmt0.format(mm)} mm`;
+}
+
+function dateStamp(ms) {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`;
+}
+
+// =========================================================================
+//  Meldinger
+// =========================================================================
+
+const els = {};
+
+// Samme melding flere ganger etter hverandre vises én gang, med antallet bak
+function log(text) {
+  const list = els.log;
+  const empty = list.querySelector(".empty");
+  if (empty) empty.remove();
+  const stamp = new Date().toLocaleTimeString("nb-NO");
+  const first = list.firstElementChild;
+  if (first && first.dataset.text === text) {
+    const n = Number(first.dataset.count) + 1;
+    first.dataset.count = n;
+    first.querySelector("time").textContent = stamp;
+    first.querySelector(".count").textContent = `× ${n}`;
+    return;
+  }
+  const li = document.createElement("li");
+  li.dataset.text = text;
+  li.dataset.count = 1;
+  const time = document.createElement("time");
+  time.textContent = stamp;
+  const span = document.createElement("span");
+  span.textContent = text;
+  const count = document.createElement("span");
+  count.className = "count";
+  li.append(time, span, count);
+  list.prepend(li);
+  while (list.children.length > LOG_MAX) list.lastElementChild.remove();
+}
+
+function setStatusEl(el, kind, text) {
+  el.dataset.state = kind;
+  el.textContent = text;
+}
+
+// =========================================================================
+//  Seriell kommunikasjon
+// =========================================================================
+
+function write(text) {
+  if (!state.writer) return Promise.resolve();
+  return state.writer.write(encoder.encode(text)).catch(() => {});
+}
+
+// Kontrollsum: CRC-16 (XMODEM), den samme som Arduinoen regner ut
+const CRC_TABLE = (() => {
+  const t = new Uint16Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i << 8;
+    for (let j = 0; j < 8; j++) c = c & 0x8000 ? ((c << 1) ^ 0x1021) & 0xffff : (c << 1) & 0xffff;
+    t[i] = c;
+  }
+  return t;
+})();
+
+function crc16(text) {
+  let crc = 0;
+  for (let i = 0; i < text.length; i++) {
+    crc = ((crc << 8) & 0xffff) ^ CRC_TABLE[((crc >> 8) ^ text.charCodeAt(i)) & 0xff];
+  }
+  return crc;
+}
+
+function crcHex(text) {
+  return crc16(text).toString(16).toUpperCase().padStart(4, "0");
+}
+
+// Sender en kommando som  $kommando*CCCC . Arduinoen forkaster den hvis
+// kontrollsummen ikke stemmer (støy på kabelen), og da sendes den på nytt.
+function send(cmd) {
+  return write(`$${cmd}*${crcHex(cmd)}\n`);
+}
+
+// Gir teksten foran *CCCC hvis kontrollsummen stemmer, ellers null
+function checked(line) {
+  const i = line.length - 5;
+  if (i < 1 || line.charCodeAt(i) !== 42) return null;      // 42 = «*»
+  const body = line.slice(0, i);
+  return line.slice(i + 1) === crcHex(body) ? body : null;
+}
+
+// En linje fra Arduinoen kom fram ødelagt. Telles og meldes høyst hvert 10. sekund.
+function noteBadLine() {
+  if (!state.ready || state.fwVersion < FIRMWARE_VERSION) return;
+  state.badLines++;
+  if (run.active) run.badLines++;
+  reportBadLines(performance.now());
+}
+
+function reportBadLines(now) {
+  const n = state.badLines - state.badReported;
+  if (n <= 0 || now - state.badReportedAt < BAD_REPORT_MS) return;
+  state.badReported = state.badLines;
+  state.badReportedAt = now;
+  log(`${n} ${n === 1 ? "linje" : "linjer"} fra Arduinoen kom fram ødelagt og ble forkastet ` +
+      `(${state.badLines} siden tilkobling). Det tyder på støy på USB-kabelen.`);
+}
+
+async function connect() {
+  let port;
+  try {
+    port = await navigator.serial.requestPort();
+  } catch {
+    return;                        // valget ble lukket uten å velge port
+  }
+  setStatusEl(els.status, "waiting", "Kobler til …");
+  try {
+    await port.open({ baudRate: BAUD_RATE, bufferSize: SERIAL_BUFFER });
+  } catch {
+    setStatusEl(els.status, "error", "Porten er opptatt");
+    log("Fikk ikke åpnet porten. Lukk Seriell monitor i Arduino IDE (og andre programmer som bruker porten), og prøv igjen.");
+    return;
+  }
+  state.port = port;
+  state.connected = true;
+  state.ready = false;
+  state.silent = false;
+  state.zeroed = false;
+  state.havePos = false;
+  state.writer = port.writable.getWriter();
+  state.readDone = readLoop(port);
+  setStatusEl(els.status, "waiting", "Venter på Arduinoen …");
+  render();
+
+  // Arduinoen starter på nytt når porten åpnes og sender KLAR når den er klar.
+  // Kommer ikke KLAR, spør vi med "?".
+  state.readyTimer = setTimeout(() => {
+    if (!state.connected || state.ready) return;
+    write("?\n");
+    state.readyTimer = setTimeout(() => {
+      if (!state.connected || state.ready) return;
+      setStatusEl(els.status, "error", "Arduinoen svarer ikke");
+      log("Fikk ikke svar. Sjekk at gantry_v7.ino er lastet opp på Arduinoen, og at du valgte riktig port.");
+    }, 2000);
+  }, 3000);
+}
+
+async function readLoop(port) {
+  const decoder = new TextDecoder();
+  let buffer = "";
+  // Ved «ikke-alvorlige» feil (for eksempel overfylt buffer) lager porten en ny
+  // strøm, og vi leser videre. Forsvinner porten, blir port.readable null.
+  while (state.port === port && port.readable) {
+    const stream = port.readable;
+    const reader = stream.getReader();
+    state.reader = reader;
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let i;
+        while ((i = buffer.indexOf("\n")) >= 0) {
+          handleLine(buffer.slice(0, i).replace(/\r$/, ""));
+          buffer = buffer.slice(i + 1);
+        }
+        if (buffer.length > 500) buffer = "";
+        tick();
+      }
+    } catch (err) {
+      if (err && err.name === "BufferOverrunError") {
+        log("PC-en klarte ikke å lese fort nok, og noen data gikk tapt. Opptaket viser hvor mange målinger som mangler.");
+        imu.expectSeq = null;
+      }
+    } finally {
+      try { reader.releaseLock(); } catch { /* allerede frigitt */ }
+    }
+    if (port.readable === stream) break;   // ingen ny strøm: porten er borte
+  }
+  if (state.connected && state.port === port) lostConnection();
+}
+
+// Kalles fra lesesløyfen, som går hele tiden fordi Arduinoen sender data, også
+// når vinduet ligger bak andre (da går tidsbrytere bare én gang i sekundet).
+function tick() {
+  const now = performance.now();
+  if (run.active && now - state.lastHeartbeat >= HEARTBEAT_MS) {
+    state.lastHeartbeat = now;
+    send("K");                     // livstegn mens et program kjører
+  }
+  runTick(now);
+  linkTick(now);
+}
+setInterval(tick, 100);
+
+// Kommandoer uten eget svar sendes jevnlig, og nullstilling sendes på nytt til den er bekreftet
+function linkTick(now) {
+  if (!state.ready || state.fwVersion < FIRMWARE_VERSION) return;
+  if (now - state.lastRefresh >= REFRESH_MS) {
+    send("M 1");
+    sendEnable();
+  }
+  const z = state.zeroPending;
+  if (z && now - z.at >= CONFIRM_MS) {
+    if (z.tries >= 4) {
+      state.zeroPending = null;
+      log("Arduinoen bekreftet ikke nullstillingen. Trykk Nullstill her igjen.");
+    } else {
+      z.tries++;
+      z.at = now;
+      send("N");
+    }
+  }
+  reportBadLines(now);
+}
+
+const SAMPLE_RE = /^A[0-9A-F]{14}$/;
+
+function handleLine(line) {
+  if (line.length === 15 && line.charCodeAt(0) === 65) {   // «A»: én måling fra akselerometeret
+    if (SAMPLE_RE.test(line)) handleSample(line); else noteBadLine();
+    return;
+  }
+  if (line.charCodeAt(0) === 35) {                         // «#»: melding til brukeren
+    const text = line.replace(/^#\s*/, "").trim();
+    if (text) log(text);
+    return;
+  }
+  const body = checked(line);
+  if (body === null) {
+    // Eldre kode på Arduinoen sender KLAR uten kontrollsum. Da sier vi fra.
+    if (/^KLAR \d+ \d+ \d+$/.test(line)) { onReady(line); return; }
+    if (line.trim()) noteBadLine();
+    return;
+  }
+  if (body.startsWith("P ")) { handlePosition(body); return; }
+  if (body === "QB") { runOnSynced(); return; }
+  if (body.startsWith("Q ")) { runOnAck(parseInt(body.slice(2), 10)); return; }
+  if (body.startsWith("D ")) { runOnDone(parseInt(body.slice(2), 10)); return; }
+  if (body === "X") { runOnAborted(); return; }
+  if (body === "NULL") { onZeroed(); return; }
+  if (body.startsWith("IMU ")) { handleImuInfo(body); return; }
+  if (body.startsWith("L ")) {
+    const n = parseInt(body.slice(2), 10);
+    if (n > 0) noteLost(n);
+    return;
+  }
+  if (body.startsWith("AX ")) {
+    const v = body.slice(3).trim().split(/\s+/).map(Number);
+    if (v.length === 6 && v.every((n) => n > 0)) {
+      state.axMax = [v[0], v[2], v[4]];
+      state.axAcc = [v[1], v[3], v[5]];
+      planDirty();
+      renderSettings();
+    }
+    return;
+  }
+  if (body.startsWith("KLAR")) { onReady(body); return; }
+}
+
+function onReady(line) {
+  const parts = line.trim().split(/\s+/);
+  state.stepsPerRev = Number(parts[1]) > 0 ? Number(parts[1]) : 1600;
+  state.fwVersion = Number(parts[2]) || 0;
+  state.queueSize = Math.max(1, Math.min(8, Number(parts[3]) || 4));
+  clearTimeout(state.readyTimer);
+  const current = state.fwVersion >= FIRMWARE_VERSION;
+  if (current) {
+    send("M 1");                   // slå på målingene fra akselerometeret
+    sendEnable();
+  }
+  const wasReady = state.ready;
+  state.zeroed = false;
+  state.zeroPending = null;
+  state.fwHold = state.fwStopping = false;
+  state.fwState = "I";
+  state.held.clear();
+  state.pointerHeld.clear();
+  stopResend();
+  if (run.active) finishRun("avbrutt", "Arduinoen startet på nytt");
+  if (wasReady) {
+    log("Arduinoen startet på nytt. Nullstill posisjonen igjen før du kjører et program.");
+  } else {
+    state.ready = true;
+    state.lastReportAt = performance.now();
+    if (current) {
+      setStatusEl(els.status, "ready", "Klar");
+      log("Arduinoen er klar.");
+    }
+  }
+  if (!current) {
+    setStatusEl(els.status, "error", "Last opp ny kode");
+    log(`Arduinoen har en eldre versjon av koden (versjon ${state.fwVersion}). Last opp den nye ` +
+        `gantry_v7.ino (versjon ${FIRMWARE_VERSION}) før du kjører. Siden og Arduinoen må ha samme versjon.`);
+  }
+  planDirty();
+  render();
+}
+
+// P x y z tilstand enable siste_ferdige pause (1 = pause, 2 = stopper)
+function handlePosition(line) {
+  const p = line.slice(2).trim().split(/\s+/);
+  if (p.length < 7) return;
+  const v = p.slice(0, 3).map(Number);
+  if (!v.every(Number.isFinite)) return;
+  state.pos = v;
+  state.havePos = true;
+  state.lastReportAt = performance.now();
+  const fwState = p[3];
+  const en = Number(p[4]);
+  const changed = fwState !== state.fwState || en !== state.enMask;
+  state.fwState = fwState;
+  state.enMask = Number.isFinite(en) ? en : 7;
+  state.fwHold = p[6] === "1";
+  state.fwStopping = p[6] === "2";
+  if (state.silent && state.ready) {
+    state.silent = false;
+    setStatusEl(els.status, "ready", "Klar");
+  }
+  if (rec.active) recAddPosition(v);
+  runOnDone(parseInt(p[5], 10));   // fanger opp en D-linje som ble ødelagt på veien
+  if (changed) {
+    refreshCtx();
+    renderRun();
+    renderZero();
+  }
+  trailAdd();
+  showPositions();
+  mapDirty = true;
+}
+
+function onZeroed() {
+  state.zeroPending = null;
+  state.zeroed = true;
+  state.zeroedAt = Date.now();
+  state.pos = [0, 0, 0];
+  trail.length = 0;
+  log("Posisjonen er nullstilt. Dette er nå startpunktet for programmene.");
+  planDirty();
+  render();
+}
+
+async function closePort() {
+  const { port, reader, writer, readDone } = state;
+  state.port = state.reader = state.writer = state.readDone = null;
+  try { await reader?.cancel(); } catch { /* lukket */ }
+  try { await readDone; } catch { /* lukket */ }
+  try { writer?.releaseLock(); } catch { /* lukket */ }
+  try { await port?.close(); } catch { /* lukket */ }
+}
+
+async function disconnect() {
+  if (run.active && !confirm("Et program kjører. Vil du stoppe det og koble fra?")) return;
+  if (state.ready) { await send("S"); await send("S"); }
+  if (run.active) finishRun("avbrutt", "Koblet fra");
+  state.connected = false;
+  state.ready = false;
+  state.zeroed = false;
+  state.held.clear();
+  state.pointerHeld.clear();
+  stopResend();
+  clearTimeout(state.readyTimer);
+  await closePort();
+  setStatusEl(els.status, "idle", "Ikke tilkoblet");
+  imuDisconnected();
+  render();
+}
+
+function lostConnection() {
+  state.connected = false;
+  state.ready = false;
+  state.zeroed = false;
+  state.held.clear();
+  state.pointerHeld.clear();
+  stopResend();
+  clearTimeout(state.readyTimer);
+  closePort();
+  setStatusEl(els.status, "error", "Forbindelsen ble brutt");
+  log("Forbindelsen til Arduinoen ble brutt. Motorene stopper av seg selv.");
+  if (run.active) finishRun("avbrutt", "Forbindelsen ble brutt");
+  imuDisconnected();
+  render();
+}
+
+// Varsle hvis Arduinoen slutter å sende posisjon
+setInterval(() => {
+  if (state.ready && !state.silent && performance.now() - state.lastReportAt > SILENT_LIMIT_MS) {
+    state.silent = true;
+    setStatusEl(els.status, "error", "Ingen svar fra Arduinoen");
+    log("Arduinoen har ikke sendt posisjon på over ett sekund. Sjekk kabelen.");
+  }
+}, 500);
+
+function sendEnable() {
+  if (!state.writer) return;
+  let mask = 0;
+  AXES.forEach((a, k) => { if (settings.enable[a] === "auto") mask |= 1 << k; });
+  const ms = Math.round(Math.max(0, settings.enableDelay) * 1000);
+  state.lastRefresh = performance.now();
+  send(`E ${mask} ${ms}`);
+}
+
+// =========================================================================
+//  Manuell kjøring
+// =========================================================================
+
+function directions() {
+  const d = { x: 0, y: 0, z: 0 };
+  for (const code of new Set([...state.held, ...state.pointerHeld])) {
+    const [axis, sign] = KEYMAP[code];
+    d[axis] += sign;            // venstre + høyre samtidig blir 0
+  }
+  return d;
+}
+
+function moving() {
+  const d = directions();
+  return d.x !== 0 || d.y !== 0 || d.z !== 0;
+}
+
+function jogAllowed() {
+  return state.ready && state.fwVersion >= FIRMWARE_VERSION && !run.active;
+}
+
+function jogLine() {
+  const d = directions();
+  return `J ${d.x} ${d.y} ${d.z} ${Math.round(settings.jogPct)}`;
+}
+
+function sendJog() {
+  if (jogAllowed()) send(jogLine());
+}
+
+function startResend() {
+  if (!state.resendTimer) state.resendTimer = setInterval(sendJog, RESEND_MS);
+}
+
+function stopResend() {
+  clearInterval(state.resendTimer);
+  state.resendTimer = null;
+}
+
+// Kalles hver gang en tast trykkes eller slippes
+function updateJog() {
+  renderKeys();
+  refreshCtx();
+  if (!jogAllowed()) { stopResend(); return; }
+  sendJog();
+  if (moving()) {
+    startResend();
+  } else {
+    stopResend();
+    sendJog();                     // stopp sendes to ganger, i tilfelle den ene blir ødelagt
+  }
+}
+
+// Stopp-knappen, mellomrom og Esc: pause hvis et program kjører, ellers stopp
+function stopPressed() {
+  if (run.active) {
+    if (run.status === "running") pauseRun();
+    return;
+  }
+  releaseKeys(true);
+}
+
+function releaseKeys(sendStop) {
+  state.held.clear();
+  state.pointerHeld.clear();
+  stopResend();
+  if (sendStop && state.ready && !run.active) { send("S"); send("S"); }
+  renderKeys();
+  refreshCtx();
+}
+
+function setJogPct(pct) {
+  if (!Number.isFinite(pct)) return;
+  settings.jogPct = Math.min(100, Math.max(1, Math.round(pct)));
+  saveSettings();
+  if (moving()) sendJog();
+  refreshCtx();
+  renderSpeed();
+}
+
+function zeroHere() {
+  if (!state.ready || run.active || state.fwVersion < FIRMWARE_VERSION) return;
+  if (state.fwState !== "I") {
+    log("Vent til gantryen står stille før du nullstiller.");
+    return;
+  }
+  state.zeroPending = { at: performance.now(), tries: 1 };
+  send("N");
+}
+
+// =========================================================================
+//  Planlegging av programmene (alle mål i mm, regnet fra nullpunktet)
+// =========================================================================
+
+function dist3(a, b) { return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]); }
+
+// Fart [mm/s] og akselerasjon [mm/s²] langs en rett linje. Ingen akse får gå
+// fortere enn pct % av sin toppfart, eller akselerere raskere enn den tåler.
+function lineLimits(from, to, pct) {
+  const d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+  const L = Math.hypot(d[0], d[1], d[2]);
+  if (L < 1e-9) return null;
+  const lim = limitsMm();
+  let v = Infinity, a = Infinity;
+  for (let k = 0; k < 3; k++) {
+    const u = Math.abs(d[k]) / L;
+    if (u < 1e-12) continue;
+    v = Math.min(v, lim[k].v / u);
+    a = Math.min(a, lim[k].a / u);
+  }
+  return { L, v: (v * pct) / 100, a };
+}
+
+// Tid for en linje med myk start og stopp
+function lineTime(L, v, a) {
+  return L >= (v * v) / a ? L / v + v / a : 2 * Math.sqrt(L / a);
+}
+
+function programOptions() {
+  return {
+    area: { x: settings.area.x, y: settings.area.y },
+    D: settings.diameter,
+    zd: Math.max(0, settings.zDown),
+    pct: settings.speed,
+    p1: { ...settings.p1 },
+    p2: { ...settings.p2, weeds: settings.p2.weeds.map((w) => ({ ...w })), crops: settings.p2.crops.map((c) => ({ ...c })) },
+  };
+}
+
+function validateOptions(o, kind) {
+  const e = [];
+  const ok = (v) => typeof v === "number" && Number.isFinite(v);
+  if (!ok(o.area.x) || o.area.x <= 0 || !ok(o.area.y) || o.area.y <= 0) e.push("Skriv inn lengden på området i X og Y.");
+  if (!ok(o.D) || o.D <= 0) e.push("Skriv inn spinnerdiameteren.");
+  if (!ok(o.zd) || o.zd < 0) e.push("Z ned må være 0 eller mer.");
+  if (!ok(o.pct) || o.pct < 1 || o.pct > 100) e.push("Farten må være mellom 1 og 100 %.");
+  if (kind === 1 && (!ok(o.p1.overlap) || o.p1.overlap < 0 || o.p1.overlap > 90)) e.push("Overlappen må være mellom 0 og 90 %.");
+  if (kind === 2) {
+    if (!ok(o.p2.dwell) || o.p2.dwell < 0) e.push("Tid nede må være 0 eller mer.");
+    if (!ok(o.p2.margin) || o.p2.margin < 0) e.push("Ekstra avstand må være 0 eller mer.");
+  }
+  return e;
+}
+
+// Lager en liste med linjer. add() hopper over linjer som ikke flytter noe.
+function stepList(start) {
+  const steps = [];
+  let cur = start.slice();
+  return {
+    steps,
+    at: () => cur,
+    move(to, phase, nr = 0, seq = 0) {
+      if (dist3(cur, to) < 1e-6) return;
+      steps.push({ type: "move", from: cur, to, phase, nr, seq });
+      cur = to;
+    },
+    dwell(ms, phase, nr = 0, seq = 0) {
+      if (ms > 0) steps.push({ type: "dwell", ms, phase, nr, seq });
+    },
+  };
+}
+
+// ---------- Program 1: dekk hele området i striper ----------
+//
+// Stripene går langs én akse. Første stripe ligger en halv diameter inn fra
+// kanten, siste stripe en halv diameter fra motsatt kant, og stripene imellom
+// fordeles jevnt med høyst én diameter (minus overlapp) mellom seg. Da dekker
+// spinneren hele bredden. I enden av stripene går midten av spinneren helt ut
+// til kanten, så også kanter og hjørner blir dekket. Med «hold innenfor»
+// stopper midten en halv diameter fra kanten i stedet.
+function planP1(o, start) {
+  const list = stepList(start);
+  const D = o.D, zd = o.zd;
+  const along = o.p1.dir === "x" ? 0 : 1;   // aksen stripene går langs
+  const across = 1 - along;
+  const lenAcross = across === 0 ? o.area.x : o.area.y;
+  const lenAlong = along === 0 ? o.area.x : o.area.y;
+  const spacingMax = D * (1 - Math.min(90, Math.max(0, o.p1.overlap)) / 100);
+
+  let centres;
+  if (lenAcross <= D) {
+    centres = [lenAcross / 2];
+  } else {
+    const n = Math.ceil((lenAcross - D) / spacingMax - 1e-9) + 1;
+    const s = (lenAcross - D) / (n - 1);
+    centres = Array.from({ length: n }, (_, i) => D / 2 + i * s);
+  }
+  let a0 = 0, a1 = lenAlong;
+  if (o.p1.inside) {
+    if (lenAlong <= D) { a0 = lenAlong / 2; a1 = lenAlong / 2; }
+    else { a0 = D / 2; a1 = lenAlong - D / 2; }
+  }
+  const P = (c, a, z) => { const p = [0, 0, z]; p[across] = c; p[along] = a; return p; };
+
+  if (Math.abs(list.at()[2]) > 1e-6) list.move([list.at()[0], list.at()[1], 0], "opp");
+  list.move(P(centres[0], a0, 0), "til_start");
+  list.move(P(centres[0], a0, -zd), "ned", 1, 1);
+  let at = a0;
+  centres.forEach((c, i) => {
+    const end = at === a0 ? a1 : a0;
+    list.move(P(c, end, -zd), "stripe", i + 1, i + 1);
+    at = end;
+    if (i < centres.length - 1) list.move(P(centres[i + 1], at, -zd), "flytt", i + 1, i + 1);
+  });
+  list.move(P(centres[centres.length - 1], at, 0), "opp", centres.length, centres.length);
+  list.move([0, 0, 0], "hjem");
+  return {
+    kind: 1, steps: list.steps, errors: [],
+    stripes: centres.length, spacing: centres.length > 1 ? centres[1] - centres[0] : 0,
+    along, inset: centres[0], overhang: o.p1.inside ? 0 : D / 2, D,
+  };
+}
+
+// ---------- Program 2: kjør innom ugresspunktene, rundt kulturplantene ----------
+
+const POLY_SIDES = 16;   // hver sone rundt en kulturplante tilnærmes med en 16-kant utenfor sirkelen
+
+// Sonene spinneren ikke skal inn i: kulturplantens radius + halve spinneren + ekstra avstand
+function keepOutZones(o) {
+  const extra = o.D / 2 + Math.max(0, o.p2.margin);
+  return o.p2.crops.map((c, i) => ({ x: c.x, y: c.y, r: c.r, R: c.r + extra, nr: i + 1 }));
+}
+
+function zoneAt(zones, x, y) {
+  for (const z of zones) {
+    if ((x - z.x) ** 2 + (y - z.y) ** 2 < z.R * z.R * (1 - 1e-9)) return z;
+  }
+  return null;
+}
+
+// Går linjen fra a til b klar av alle sonene?
+function segmentClear(zones, ax, ay, bx, by) {
+  const dx = bx - ax, dy = by - ay;
+  const len2 = dx * dx + dy * dy;
+  for (const z of zones) {
+    let t = len2 > 0 ? ((z.x - ax) * dx + (z.y - ay) * dy) / len2 : 0;
+    t = t < 0 ? 0 : t > 1 ? 1 : t;
+    const px = ax + t * dx - z.x, py = ay + t * dy - z.y;
+    if (px * px + py * py < z.R * z.R * (1 - 1e-9)) return false;
+  }
+  return true;
+}
+
+// Graf med endepunktene og hjørnene rundt hver sone. Korteste vei mellom to
+// punkter går i rette linjer mellom disse hjørnene.
+function makeGraph(zones, area, terminals) {
+  const nodes = terminals.map((p) => ({ x: p.x, y: p.y }));
+  const inArea = (x, y) => x >= -1e-6 && x <= area.x + 1e-6 && y >= -1e-6 && y <= area.y + 1e-6;
+  for (const z of zones) {
+    const Rv = (z.R / Math.cos(Math.PI / POLY_SIDES)) * 1.003 + 0.05;
+    for (let j = 0; j < POLY_SIDES; j++) {
+      const ang = (2 * Math.PI * (j + 0.5)) / POLY_SIDES;
+      const x = z.x + Rv * Math.cos(ang), y = z.y + Rv * Math.sin(ang);
+      if (inArea(x, y) && !zoneAt(zones, x, y)) nodes.push({ x, y });
+    }
+  }
+  const V = nodes.length;
+  const vis = new Uint8Array(V * V);   // 0 = ikke sjekket, 1 = fri, 2 = sperret
+  const clear = (i, j) => {
+    const k = i * V + j;
+    if (!vis[k]) {
+      const free = segmentClear(zones, nodes[i].x, nodes[i].y, nodes[j].x, nodes[j].y);
+      vis[k] = vis[j * V + i] = free ? 1 : 2;
+    }
+    return vis[k] === 1;
+  };
+  return { nodes, V, clear };
+}
+
+function dijkstra(g, src) {
+  const { nodes, V } = g;
+  const dist = new Float64Array(V).fill(Infinity);
+  const prev = new Int32Array(V).fill(-1);
+  const done = new Uint8Array(V);
+  dist[src] = 0;
+  for (let it = 0; it < V; it++) {
+    let u = -1, best = Infinity;
+    for (let i = 0; i < V; i++) if (!done[i] && dist[i] < best) { best = dist[i]; u = i; }
+    if (u < 0) break;
+    done[u] = 1;
+    const ux = nodes[u].x, uy = nodes[u].y;
+    for (let v = 0; v < V; v++) {
+      if (done[v]) continue;
+      const nd = best + Math.hypot(nodes[v].x - ux, nodes[v].y - uy);
+      if (nd < dist[v] && g.clear(u, v)) { dist[v] = nd; prev[v] = u; }
+    }
+  }
+  return { dist, prev };
+}
+
+function pathTo(res, from, to) {
+  const path = [];
+  for (let v = to; v !== -1; v = res.prev[v]) {
+    path.push(v);
+    if (v === from) break;
+  }
+  path.reverse();
+  return path[0] === from ? path : null;
+}
+
+// Rekkefølge: nærmeste nabo fra start, forbedret med 2-opt. Start og slutt (nullpunktet) ligger fast.
+function shortestOrder(targets, d) {
+  const left = new Set(targets);
+  const tour = [];
+  let at = 0;
+  while (left.size) {
+    let best = null, bd = Infinity;
+    for (const t of left) {
+      const x = d(at, t);
+      if (x < bd) { bd = x; best = t; }
+    }
+    tour.push(best);
+    left.delete(best);
+    at = best;
+  }
+  const full = [0, ...tour, 1];
+  let improved = true, rounds = 0;
+  while (improved && rounds++ < 100) {
+    improved = false;
+    for (let i = 1; i < full.length - 2; i++) {
+      for (let j = i + 1; j < full.length - 1; j++) {
+        const delta = d(full[i - 1], full[j]) + d(full[i], full[j + 1]) - d(full[i - 1], full[i]) - d(full[j], full[j + 1]);
+        if (delta < -1e-9) {
+          for (let a = i, b = j; a < b; a++, b--) [full[a], full[b]] = [full[b], full[a]];
+          improved = true;
+        }
+      }
+    }
+  }
+  return full.slice(1, -1);
+}
+
+function planP2(o, start) {
+  const zones = keepOutZones(o);
+  const area = o.area;
+  const weeds = o.p2.weeds.map((w, i) => {
+    let status = "ok", note = "";
+    if (w.x < 0 || w.y < 0 || w.x > area.x || w.y > area.y) {
+      status = "bad"; note = "Utenfor området";
+    } else {
+      const z = zoneAt(zones, w.x, w.y);
+      if (z) { status = "bad"; note = `For nær kulturplante ${z.nr}`; }
+    }
+    return { x: w.x, y: w.y, nr: i + 1, status, note, seq: 0 };
+  });
+  const errors = [];
+  const sz = zoneAt(zones, start[0], start[1]);
+  if (sz) errors.push(`Spinneren står for nær kulturplante ${sz.nr}. Kjør den bort først.`);
+  const hz = zoneAt(zones, 0, 0);
+  if (hz) errors.push(`Nullpunktet ligger for nær kulturplante ${hz.nr}.`);
+
+  // Endepunkter i grafen: 0 = start, 1 = nullpunktet, 2 … = ugress som kan nås
+  const okWeeds = weeds.filter((w) => w.status === "ok");
+  const g = makeGraph(zones, area, [{ x: start[0], y: start[1] }, { x: 0, y: 0 }, ...okWeeds]);
+  const runs = [];
+  let targets = [];
+  if (!errors.length) {
+    runs[0] = dijkstra(g, 0);
+    if (!Number.isFinite(runs[0].dist[1])) errors.push("Finner ingen vei tilbake til nullpunktet rundt kulturplantene.");
+    okWeeds.forEach((w, i) => {
+      if (!Number.isFinite(runs[0].dist[2 + i])) { w.status = "bad"; w.note = "Ingen vei dit"; }
+    });
+    targets = okWeeds.map((w, i) => 2 + i).filter((t) => okWeeds[t - 2].status === "ok");
+    for (const t of targets) runs[t] = dijkstra(g, t);
+  }
+  const d = (a, b) => (runs[a] ? runs[a].dist[b] : runs[b].dist[a]);
+  let order = targets.slice();
+  if (o.p2.order === "short" && order.length > 1) order = shortestOrder(order, d);
+
+  const list = stepList(start);
+  const legs = [];
+  if (!errors.length && order.length) {
+    if (Math.abs(list.at()[2]) > 1e-6) list.move([list.at()[0], list.at()[1], 0], "opp");
+    let at = 0;
+    order.forEach((t, k) => {
+      const w = okWeeds[t - 2];
+      w.seq = k + 1;
+      const path = pathTo(runs[at], at, t);
+      legs.push(path.map((n) => [g.nodes[n].x, g.nodes[n].y]));
+      for (const n of path.slice(1)) list.move([g.nodes[n].x, g.nodes[n].y, 0], "til_punkt", w.nr, w.seq);
+      list.move([w.x, w.y, -o.zd], "ned", w.nr, w.seq);
+      list.dwell(Math.round(o.p2.dwell * 1000), "venter", w.nr, w.seq);
+      list.move([w.x, w.y, 0], "opp", w.nr, w.seq);
+      at = t;
+    });
+    const back = pathTo(runs[at], at, 1);
+    legs.push(back.map((n) => [g.nodes[n].x, g.nodes[n].y]));
+    for (const n of back.slice(1)) list.move([g.nodes[n].x, g.nodes[n].y, 0], "hjem");
+  }
+  return { kind: 2, steps: list.steps, errors, weeds, zones, legs, visits: order.length, D: o.D };
+}
+
+// Til nullpunktet: Z opp først, så korteste vei rundt kulturplantene
+function planHome(o, start) {
+  const list = stepList(start);
+  if (Math.abs(start[2]) > 1e-6) list.move([start[0], start[1], 0], "opp");
+  let zones = keepOutZones(o).filter((z) => !zoneAt([z], start[0], start[1]) && !zoneAt([z], 0, 0));
+  const g = makeGraph(zones, { x: Math.max(o.area.x, start[0]), y: Math.max(o.area.y, start[1]) },
+                      [{ x: start[0], y: start[1] }, { x: 0, y: 0 }]);
+  const res = dijkstra(g, 0);
+  const path = pathTo(res, 0, 1);
+  if (path) {
+    for (const n of path.slice(1)) list.move([g.nodes[n].x, g.nodes[n].y, 0], "hjem");
+  } else {
+    list.move([0, 0, 0], "hjem");
+  }
+  return { kind: "hjem", steps: list.steps, errors: [] };
+}
+
+// Beregnet tid og strekning. Lagrer lengden på hver linje (brukes til fremdriften).
+function estimatePlan(plan, pct) {
+  let seconds = 0, length = 0, down = 0;
+  for (const s of plan.steps) {
+    if (s.type === "dwell") { seconds += s.ms / 1000; s.len = 0; continue; }
+    const p = lineLimits(s.from, s.to, pct);
+    s.len = p ? p.L : 0;
+    if (!p) continue;
+    seconds += lineTime(p.L, p.v, p.a) + 0.012;   // + litt tid til å slå på driverne og bytte linje
+    length += p.L;
+    if (s.phase === "stripe" || s.phase === "flytt") down += p.L;
+  }
+  return { seconds, length, down };
+}
+
+// Forhåndsvisning: planen regnet fra nullpunktet med innstillingene som står nå
+const preview = { plan: null, est: null, errors: [] };
+let planTimer = null;
+
+function planDirty() {
+  clearTimeout(planTimer);
+  planTimer = setTimeout(replan, 120);
+}
+
+function replan() {
+  const kind = settings.program;
+  const o = programOptions();
+  const errors = validateOptions(o, kind);
+  let plan = null, est = null;
+  if (!errors.length) {
+    plan = kind === 1 ? planP1(o, [0, 0, 0]) : planP2(o, [0, 0, 0]);
+    est = estimatePlan(plan, o.pct);
+    errors.push(...plan.errors);
+  }
+  preview.plan = plan;
+  preview.est = est;
+  preview.errors = errors;
+  renderPlan();
+  updateWeedStates();
+  mapDirty = true;
+  renderRun();
+}
+
+// =========================================================================
+//  Kjøring av et program
+// =========================================================================
+//
+// Først sendes B, og Arduinoen svarer QB: neste linje i køen har nummer 1.
+// Så sendes linjene (G og W) én og én. Arduinoen svarer «Q n» når linje n er
+// tatt imot og «D n» når den er ferdig. Neste linje sendes når den forrige er
+// tatt imot, og høyst så mange som får plass i køen er ikke ferdige.
+//
+// Kommer det ikke svar, sendes linjen på nytt. Arduinoen tar bare imot det
+// nummeret den venter på, så en linje kan aldri bli hoppet over eller kjørt to
+// ganger. Pause (H), fortsett (R) og stopp (S) sendes på nytt til Arduinoen
+// bekrefter dem i posisjonslinjen. Når gantryen har stoppet, svarer den X.
+
+const SYNC_TRIES = 12;           // så mange forsøk på å starte (B) før siden gir opp
+const ABORT_GIVE_UP_MS = 8000;   // så lenge siden venter på at Arduinoen bekrefter stopp
+const MAX_STEPS = 65000;         // Arduinoen nummererer linjene med 16 bit
+
+const run = {
+  active: false, kind: 0, label: "", plan: null, steps: [], cmds: [],
+  synced: false, syncAt: 0, syncTries: 0,
+  sentId: 0, ackId: 0, doneId: 0, done: 0, sentAt: 0,   // linje i (fra 0) har nummer i + 1
+  holdCmdAt: 0, holdOk: false, holdNotedAt: -Infinity, stopAt: 0, abortAt: 0,
+  resends: 0, badLines: 0,
+  status: "idle",          // running, paused, aborting, done, aborted, error
+  startWall: 0, endWall: 0, pausedMs: 0, pauseStart: 0, pauses: 0,
+  cursor: [0, 0, 0],       // målet (i steg) for siste linje som er laget
+  doneLen: 0, totalLen: 0, est: 0, pct: 0,
+  options: null, logged: false, autoRec: false, logNr: 0,
+  result: "", reason: "",
+};
+
+const KIND_LABEL = { 1: "Program 1", 2: "Program 2", kal: "Kalibrering", hjem: "Til nullpunktet" };
+const KIND_MODE = { 1: "program1", 2: "program2", kal: "kalibrering", hjem: "til_null" };
+
+// Kan programmet startes nå? Gir en forklaring hvis ikke.
+function startBlocker(kind) {
+  if (!state.ready) return "Koble til Arduinoen for å starte.";
+  if (state.fwVersion < FIRMWARE_VERSION) return `Last opp den nye gantry_v7.ino (versjon ${FIRMWARE_VERSION}) på Arduinoen for å kunne kjøre.`;
+  if (run.active) return "Et program kjører.";
+  if (kind === 1 || kind === 2 || kind === "hjem") {
+    if (!mechOk()) return "Bekreft mm per omdreining under Innstillinger før du kjører.";
+    if (!state.zeroed) return "Kjør spinneren til startpunktet og trykk Nullstill her før du starter.";
+  }
+  if (state.fwState !== "I" || moving()) return "Vent til gantryen står stille.";
+  if (kind === 1 || kind === 2) {
+    const errors = validateOptions(programOptions(), kind);
+    if (errors.length) return errors[0];
+  }
+  return "";
+}
+
+function startProgram(kind) {
+  const why = startBlocker(kind);
+  if (why) { log(why); return; }
+  const o = programOptions();
+  const plan = kind === 1 ? planP1(o, posMm()) : planP2(o, posMm());
+  if (plan.errors.length) { log(plan.errors[0]); return; }
+  if (!plan.steps.length) { log("Det er ingenting å kjøre. Legg til ugresspunkter først."); return; }
+  if (plan.steps.length > MAX_STEPS) { log("Programmet har for mange linjer. Gjør området mindre eller spinneren større."); return; }
+  if (kind === 2) {
+    const skipped = plan.weeds.filter((w) => w.status !== "ok");
+    if (skipped.length) {
+      const list = skipped.map((w) => `${w.nr} (${w.note.toLowerCase()})`).join(", ");
+      if (!confirm(`${skipped.length} av ${plan.weeds.length} ugresspunkter blir hoppet over: ${list}.\n\nVil du starte likevel?`)) return;
+    }
+  }
+  if (settings.autoRec && imu.ok && !rec.active && rec.count > 0 && !rec.saved &&
+      !confirm("Forrige opptak er ikke lagret. Vil du slette det og starte programmet?")) return;
+  beginRun({ kind, plan, pct: o.pct, options: o, logged: true });
+}
+
+function startCalibration(sign) {
+  const why = startBlocker("kal");
+  if (why) { log(why); return; }
+  const k = Number(els.calAxis.value);
+  const revs = els.calRevs.valueAsNumber;
+  if (!(revs > 0)) { log("Skriv inn antall omdreininger."); return; }
+  const to = state.pos.slice();
+  to[k] += Math.round(sign * revs * state.stepsPerRev);
+  const plan = { kind: "kal", steps: [{ type: "move", from: posMm(), to: stepsToMm(to), phase: "kalibrering", nr: 0, seq: 0 }], errors: [] };
+  // Samme fart som manuell kjøring: den farten vet dere at aksen klarer
+  beginRun({ kind: "kal", plan, pct: settings.jogPct, options: programOptions(), logged: false });
+}
+
+function startHome() {
+  const why = startBlocker("hjem");
+  if (why) { log(why); return; }
+  const o = programOptions();
+  const plan = planHome(o, posMm());
+  if (!plan.steps.length) { log("Spinneren står allerede i nullpunktet."); return; }
+  beginRun({ kind: "hjem", plan, pct: o.pct, options: o, logged: false });
+}
+
+function beginRun(cfg) {
+  const est = estimatePlan(cfg.plan, cfg.pct);
+  const now = performance.now();
+  Object.assign(run, {
+    active: true, kind: cfg.kind, label: KIND_LABEL[cfg.kind], plan: cfg.plan, steps: cfg.plan.steps, cmds: [],
+    synced: false, syncAt: now, syncTries: 1,
+    sentId: 0, ackId: 0, doneId: 0, done: 0, sentAt: 0,
+    holdCmdAt: now, holdOk: false, holdNotedAt: -Infinity, stopAt: 0, abortAt: 0,
+    resends: 0, badLines: 0,
+    status: "running",
+    startWall: Date.now(), endWall: 0, pausedMs: 0, pauseStart: 0, pauses: 0,
+    cursor: state.pos.slice(), doneLen: 0, totalLen: est.length, est: est.seconds, pct: cfg.pct,
+    options: cfg.options, logged: cfg.logged, autoRec: false, logNr: 0, result: "", reason: "",
+  });
+  releaseKeys(false);
+  trail.length = 0;
+  state.lastHeartbeat = now;
+  send("B");                       // nytt program. Fjerner også en gammel pause i Arduinoen.
+  if (cfg.logged) {
+    run.logNr = nextLogNr();
+    if (settings.autoRec && imu.ok && !rec.active) {
+      run.autoRec = recStart(true, { kind: cfg.kind, logNr: run.logNr, options: cfg.options, plan: cfg.plan });
+    }
+  }
+  if (cfg.logged) log(`${run.label} startet. Beregnet tid ${durationText(est.seconds * 1000, 0)}.`);
+  refreshCtx();
+  render();
+}
+
+// Arduinoen svarte QB: send linjene
+function runOnSynced() {
+  if (!run.active || run.synced) return;    // QB på en B som ble sendt to ganger
+  run.synced = true;
+  run.holdCmdAt = performance.now();
+  if (run.status === "paused") send("H");   // pause ble trykket før start, og B fjernet den
+  pump();
+}
+
+// Sender neste linje hvis forrige er tatt imot og det er plass i køen
+function pump() {
+  if (!run.active || !run.synced) return;
+  if (run.status !== "running" && run.status !== "paused") return;
+  if (run.sentId > run.ackId) return;
+  if (run.sentId >= run.steps.length) return;
+  if (run.sentId - run.doneId >= state.queueSize) return;
+  sendStep(run.sentId);
+}
+
+function sendStep(i) {
+  if (!run.cmds[i]) run.cmds[i] = stepCommand(i);   // lages én gang, så en omsending blir helt lik
+  run.sentId = i + 1;
+  run.sentAt = performance.now();
+  send(run.cmds[i]);
+}
+
+function stepCommand(i) {
+  const s = run.steps[i];
+  const id = i + 1;
+  if (s.type === "dwell") return `W ${id} ${Math.max(0, Math.round(s.ms))}`;
+  const to = mmToSteps(s.to);
+  const from = run.cursor;
+  const n = Math.max(Math.abs(to[0] - from[0]), Math.abs(to[1] - from[1]), Math.abs(to[2] - from[2]));
+  let v = 1, a = 1;
+  const p = lineLimits(stepsToMm(from), stepsToMm(to), run.pct);
+  if (p && n > 0) {
+    const perMm = n / p.L;            // steg for aksen med lengst vei per mm langs linjen
+    v = Math.max(1, Math.round(p.v * perMm));
+    a = Math.max(1, Math.round(p.a * perMm));
+  }
+  run.cursor = to;
+  return `G ${id} ${to[0]} ${to[1]} ${to[2]} ${v} ${a}`;
+}
+
+// Linjen som kjøres nå (den første som ikke er ferdig)
+function currentStep() {
+  return run.steps[run.doneId] || null;
+}
+
+// Q n: alle linjer til og med n er tatt imot
+function runOnAck(n) {
+  if (!run.active || !run.synced || !Number.isFinite(n)) return;
+  if (n > run.ackId && n <= run.sentId) {
+    run.ackId = n;
+    pump();
+  }
+  // Er n mindre enn siste linje vi sendte, ble den ikke tatt imot. runTick sender den på nytt.
+}
+
+// D n (og siste ferdige i hver P-linje): alle linjer til og med n er ferdige
+function runOnDone(n) {
+  if (!run.active || !run.synced || !Number.isFinite(n)) return;
+  if (n <= run.doneId || n > run.sentId) return;
+  for (let id = run.doneId + 1; id <= n; id++) run.doneLen += run.steps[id - 1].len || 0;
+  run.doneId = run.done = n;
+  if (n > run.ackId) run.ackId = n;
+  if (run.doneId >= run.steps.length) {
+    finishRun("fullført");
+    return;
+  }
+  pump();
+  refreshCtx();
+  renderRun();
+}
+
+function runOnAborted() {
+  if (!run.active || run.status !== "aborting") return;   // X på en S som ble sendt to ganger
+  finishRun(run.result === "feil" ? "feil" : "avbrutt", run.reason || "Avbrutt");
+}
+
+// Passer på at Arduinoen har fått alt den skal ha. Kalles ofte.
+function runTick(now) {
+  if (!run.active) return;
+  if (run.status === "aborting") {
+    if (now - run.abortAt > ABORT_GIVE_UP_MS) {
+      log("Arduinoen bekreftet ikke stoppen. Sjekk at gantryen står stille.");
+      finishRun(run.result, run.reason);
+    } else if (now - run.stopAt >= CONFIRM_MS && !(state.fwStopping && now - state.lastReportAt < 300)) {
+      run.stopAt = now;            // Arduinoen har ikke fått S (eller X ble borte): send på nytt
+      run.resends++;
+      send("S");
+    }
+    return;
+  }
+  if (!run.synced) {
+    if (now - run.syncAt >= CONFIRM_MS) {
+      if (run.syncTries >= SYNC_TRIES) {
+        finishRun("feil", "Arduinoen svarte ikke da programmet skulle starte");
+        return;
+      }
+      run.syncTries++;
+      run.syncAt = now;
+      run.resends++;
+      send("B");
+    }
+    return;
+  }
+  // Linjen ble ikke tatt imot (ødelagt på veien, eller Arduinoen var opptatt): send den på nytt
+  if (run.sentId > run.ackId && now - run.sentAt >= CONFIRM_MS) {
+    run.resends++;
+    sendStep(run.sentId - 1);
+  }
+  // Pause og fortsett: stemmer det Arduinoen melder med det siden vil?
+  const wantHold = run.status === "paused";
+  const fresh = now - state.lastReportAt < 300;
+  if (fresh && state.fwHold === wantHold) run.holdOk = true;
+  if (fresh && state.fwHold !== wantHold && now - run.holdCmdAt >= CONFIRM_MS) {
+    // Kjørte Arduinoen, og står nå på pause uten at siden ba om det, tok den pause
+    // selv fordi den ikke hørte fra PC-en. Ellers ble H eller R borte på veien.
+    if (!wantHold && run.holdOk && now - run.holdNotedAt > 10000) {
+      run.holdNotedAt = now;
+      log("Arduinoen tok pause fordi den ikke hørte fra PC-en på over ett sekund. Programmet fortsetter.");
+    }
+    run.holdOk = false;
+    run.holdCmdAt = now;
+    run.resends++;
+    send(wantHold ? "H" : "R");
+  }
+}
+
+function pauseRun() {
+  if (!run.active || run.status !== "running") return;
+  send("H");
+  send("H");                       // to ganger, i tilfelle den ene blir ødelagt
+  run.holdCmdAt = performance.now();
+  run.holdOk = false;
+  run.status = "paused";
+  run.pauseStart = Date.now();
+  run.pauses++;
+  refreshCtx();
+  renderRun();
+}
+
+function resumeRun() {
+  if (!run.active || run.status !== "paused") return;
+  send("R");
+  run.holdCmdAt = performance.now();
+  run.holdOk = false;
+  run.pausedMs += Date.now() - run.pauseStart;
+  run.pauseStart = 0;
+  run.status = "running";
+  pump();
+  refreshCtx();
+  renderRun();
+}
+
+function abortRun(result = "avbrutt") {
+  if (!run.active || run.status === "aborting") return;
+  if (run.status === "paused" && run.pauseStart) {
+    run.pausedMs += Date.now() - run.pauseStart;
+    run.pauseStart = 0;
+  }
+  run.result = result;
+  run.reason = run.reason || "Avbrutt av brukeren";
+  run.status = "aborting";
+  run.stopAt = run.abortAt = performance.now();
+  send("S");
+  send("S");                       // to ganger, i tilfelle den ene blir ødelagt
+  refreshCtx();
+  renderRun();
+}
+
+function finishRun(result, reason = "") {
+  if (!run.active) return;
+  const now = Date.now();
+  if (run.status === "paused" && run.pauseStart) run.pausedMs += now - run.pauseStart;
+  run.pauseStart = 0;
+  run.active = false;
+  run.endWall = now;
+  run.result = result;
+  run.reason = reason;
+  run.status = result === "fullført" ? "done" : result === "feil" ? "error" : "aborted";
+
+  if (run.logged) {
+    const total = run.endWall - run.startWall;
+    addRunLog({
+      nr: run.logNr, program: run.label, kind: run.kind,
+      start: run.startWall, end: run.endWall, totalMs: total, activeMs: total - run.pausedMs, pauses: run.pauses,
+      length: run.doneLen, pct: run.pct, motors: enableText(), result, reason,
+      params: paramsText(run.options, run.kind, run.plan), samples: 0, lost: 0, csv: "",
+      resends: run.resends, badLines: run.badLines,
+    });
+    if (result === "fullført") log(`${run.label} er ferdig på ${durationText(total)}.`);
+    else log(`${run.label} stoppet: ${lowerFirst(reason || result)}.`);
+  } else if (result !== "fullført") {
+    log(`${run.label} stoppet: ${lowerFirst(reason || result)}.`);
+  }
+  if (run.resends || run.badLines) {
+    const sentAgain = `${run.resends} ${run.resends === 1 ? "kommando" : "kommandoer"} sendes på nytt`;
+    const broken = `${run.badLines} ${run.badLines === 1 ? "linje" : "linjer"} fra Arduinoen`;
+    const what = run.resends && run.badLines ? `måtte ${sentAgain}, og ${broken} kom fram ødelagt`
+      : run.resends ? `måtte ${sentAgain}` : `kom ${broken} fram ødelagt`;
+    log(`Under kjøringen ${what}. Programmet tålte det, men det tyder på støy på USB-kabelen.`);
+  }
+  // Stopp opptaket litt etter, så målingene som er på vei fra Arduinoen kommer med
+  if (run.autoRec) {
+    const nr = run.logNr;
+    setTimeout(() => { if (rec.active && rec.auto && rec.logNr === nr) recStop(); }, 300);
+  }
+  refreshCtx();
+  render();
+}
+
+function lowerFirst(s) {
+  return s ? s.charAt(0).toLowerCase() + s.slice(1) : s;
+}
+
+function enableText() {
+  const auto = AXES.filter((a) => settings.enable[a] === "auto").map((a) => a.toUpperCase());
+  if (!auto.length) return "Alltid på";
+  return `${auto.join(", ")} av etter ${fmtMax2.format(settings.enableDelay)} s`;
+}
+
+function paramsText(o, kind, plan) {
+  if (!o) return "";
+  const base = `Område ${fmt0.format(o.area.x)} × ${fmt0.format(o.area.y)} mm, spinner ${fmtMax2.format(o.D)} mm, Z ned ${fmtMax2.format(o.zd)} mm`;
+  const mech = `mm/omdr X ${fmtMax2.format(settings.mmPerRev.x)}, Y ${fmtMax2.format(settings.mmPerRev.y)}, Z ${fmtMax2.format(settings.mmPerRev.z)}`;
+  if (kind === 1) {
+    return `${base}, ${plan.stripes} striper langs ${o.p1.dir.toUpperCase()}, overlapp ${fmt0.format(o.p1.overlap)} %` +
+           `${o.p1.inside ? ", spinneren innenfor i endene" : ""}; ${mech}`;
+  }
+  return `${base}, ${plan.visits} av ${o.p2.weeds.length} ugresspunkter, ${o.p2.crops.length} kulturplanter, ` +
+         `tid nede ${fmtMax2.format(o.p2.dwell)} s, ekstra avstand ${fmt0.format(o.p2.margin)} mm; ${mech}`;
+}
+
+// Hva gantryen gjør akkurat nå (lagres med hver måling i opptaket)
+function currentContext() {
+  let mode = "manuell", phase = "stille", nr = "", speed = settings.jogPct;
+  if (run.active) {
+    mode = KIND_MODE[run.kind];
+    speed = run.pct;
+    const s = currentStep();
+    if (run.status === "paused") phase = "pause";
+    else if (run.status === "aborting") phase = "stopper";
+    else phase = s ? s.phase : "slutt";
+    nr = s && s.nr ? String(s.nr) : "";
+  } else if (state.fwState === "J" || moving()) {
+    phase = "kjorer";
+  }
+  return { mode, phase, nr, speed, en: state.enMask };
+}
+
+// =========================================================================
+//  Kart over området
+// =========================================================================
+
+let mapDirty = true;
+const trail = [];   // [x, y] i mm, der spinneren har vært under kjøringen
+const view = { ox: 0, oy: 0, s: 1, hover: null };
+
+function trailAdd() {
+  if (!run.active || !state.havePos) return;
+  const p = posMm();
+  const last = trail[trail.length - 1];
+  if (!last || Math.hypot(p[0] - last[0], p[1] - last[1]) > 0.5) trail.push([p[0], p[1]]);
+  if (trail.length > 30000) trail.splice(0, trail.length - 30000);
+}
+
+function mapPlan() {
+  return run.active ? run.plan : preview.plan;
+}
+
+// Rund skritt for rutenettet (10, 20, 50, 100 … mm)
+function niceStep(span) {
+  const raw = span / 8;
+  const p = 10 ** Math.floor(Math.log10(raw));
+  for (const m of [1, 2, 5, 10]) if (m * p >= raw) return m * p;
+  return 10 * p;
+}
+
+function cssVar(name) {
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+}
+
+function drawMap() {
+  mapDirty = false;
+  const cv = els.map;
+  const W = cv.clientWidth;
+  if (!W) return;
+  const area = settings.area;
+  const ax = area.x > 0 ? area.x : 1, ay = area.y > 0 ? area.y : 1;
+  const plan = mapPlan();
+  const D = settings.diameter > 0 ? settings.diameter : 0;
+
+  // Hva som skal få plass: området, spinneren i kanten, punktene og gantryen
+  let minX = 0, minY = 0, maxX = ax, maxY = ay;
+  const grow = (x, y, r = 0) => {
+    minX = Math.min(minX, x - r); minY = Math.min(minY, y - r);
+    maxX = Math.max(maxX, x + r); maxY = Math.max(maxY, y + r);
+  };
+  grow(0, 0, D / 2);
+  grow(ax, ay, D / 2);
+  if (settings.program === 2 || (plan && plan.kind === 2)) {
+    for (const w of settings.p2.weeds) grow(w.x, w.y, 6);
+    for (const c of settings.p2.crops) grow(c.x, c.y, c.r);
+  }
+  if (state.havePos && state.ready) { const p = posMm(); grow(p[0], p[1], D / 2); }
+  const spanX = maxX - minX, spanY = maxY - minY;
+  const padPx = 26;
+  let H = Math.round(Math.min(560, Math.max(260, (W - 2 * padPx) * (spanY / spanX) + 2 * padPx)));
+  if (cv.style.height !== `${H}px`) cv.style.height = `${H}px`;
+
+  const dpr = window.devicePixelRatio || 1;
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
+    cv.width = Math.round(W * dpr);
+    cv.height = Math.round(H * dpr);
+  }
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+
+  const s = Math.min((W - 2 * padPx) / spanX, (H - 2 * padPx) / spanY);
+  const ox = padPx + ((W - 2 * padPx) - spanX * s) / 2 - minX * s;
+  const oy = H - padPx - ((H - 2 * padPx) - spanY * s) / 2 + minY * s;
+  Object.assign(view, { ox, oy, s });
+  const X = (x) => ox + x * s;
+  const Y = (y) => oy - y * s;
+
+  const ink = cssVar("--ink"), muted = cssVar("--muted"), line = cssVar("--line"), font = cssVar("--text");
+  const paper = cssVar("--paper"), weed = cssVar("--weed"), crop = cssVar("--crop"), motion = cssVar("--motion");
+
+  // Området med rutenett
+  ctx.fillStyle = paper;
+  ctx.fillRect(X(0), Y(ay), ax * s, ay * s);
+  const step = niceStep(Math.max(ax, ay));
+  ctx.strokeStyle = "rgba(29, 42, 35, 0.07)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let x = step; x < ax - 1e-6; x += step) { ctx.moveTo(Math.round(X(x)) + 0.5, Y(ay)); ctx.lineTo(Math.round(X(x)) + 0.5, Y(0)); }
+  for (let y = step; y < ay - 1e-6; y += step) { ctx.moveTo(X(0), Math.round(Y(y)) + 0.5); ctx.lineTo(X(ax), Math.round(Y(y)) + 0.5); }
+  ctx.stroke();
+  ctx.strokeStyle = line;
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(X(0), Y(ay), ax * s, ay * s);
+
+  if (plan) {
+    if (plan.kind === 1) drawP1(ctx, plan, X, Y, s, { ink, motion });
+    else if (plan.kind === 2) drawP2(ctx, plan, X, Y, s, { ink, muted, weed, crop, font });
+    else drawRoute(ctx, plan.steps, X, Y, ink, false);
+  } else if (settings.program === 2) {
+    drawPointsOnly(ctx, X, Y, s, { weed, crop, font, muted });
+  }
+
+  // Der spinneren har vært under kjøringen
+  if (trail.length > 1) {
+    ctx.strokeStyle = ink;
+    ctx.lineWidth = 2.5;
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    trail.forEach(([x, y], i) => (i ? ctx.lineTo(X(x), Y(y)) : ctx.moveTo(X(x), Y(y))));
+    ctx.stroke();
+  }
+
+  // Nullpunktet
+  ctx.fillStyle = ink;
+  ctx.fillRect(X(0) - 4, Y(0) - 4, 8, 8);
+  ctx.font = `600 12px ${font}`;
+  ctx.textAlign = "right";
+  ctx.textBaseline = "top";
+  ctx.fillText("0", X(0) - 6, Y(0) + 2);
+
+  // Spinneren nå
+  if (state.ready && state.havePos) {
+    const p = posMm();
+    if (D > 0) {
+      ctx.setLineDash([4, 3]);
+      ctx.strokeStyle = ink;
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      ctx.arc(X(p[0]), Y(p[1]), (D / 2) * s, 0, 2 * Math.PI);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    ctx.fillStyle = motion;
+    ctx.strokeStyle = ink;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(X(p[0]), Y(p[1]), 6, 0, 2 * Math.PI);
+    ctx.fill();
+    ctx.stroke();
+  }
+  // Mål på kantene, oppå alt annet
+  ctx.font = `12px ${font}`;
+  const label = (text, x, y, align) => {
+    const w = ctx.measureText(text).width;
+    const left = align === "right" ? x - w : x;
+    ctx.fillStyle = "rgba(255, 255, 255, 0.85)";
+    ctx.fillRect(left - 3, y - 8, w + 6, 16);
+    ctx.fillStyle = muted;
+    ctx.textAlign = align;
+    ctx.textBaseline = "middle";
+    ctx.fillText(text, x, y);
+  };
+  label(`X ${fmt0.format(ax)} mm`, X(ax) - 4, Y(0) - 10, "right");
+  label(`Y ${fmt0.format(ay)} mm`, X(0) + 4, Y(ay) + 10, "left");
+  ctx.textAlign = "left";
+  ctx.textBaseline = "alphabetic";
+}
+
+// Ruten sett ovenfra. Linjer med spinneren nede er heltrukne, resten stiplet.
+function drawRoute(ctx, steps, X, Y, ink, dashTravel) {
+  ctx.strokeStyle = ink;
+  ctx.lineWidth = 1.5;
+  ctx.lineJoin = "round";
+  ctx.lineCap = "round";
+  for (const st of steps) {
+    if (st.type !== "move") continue;
+    if (Math.abs(st.from[0] - st.to[0]) < 1e-9 && Math.abs(st.from[1] - st.to[1]) < 1e-9) continue;
+    const travel = st.from[2] > -1e-6 && st.to[2] > -1e-6;
+    ctx.setLineDash(dashTravel && travel ? [5, 4] : []);
+    ctx.beginPath();
+    ctx.moveTo(X(st.from[0]), Y(st.from[1]));
+    ctx.lineTo(X(st.to[0]), Y(st.to[1]));
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+}
+
+function drawP1(ctx, plan, X, Y, s, c) {
+  // Det spinneren dekker: ruten med spinneren nede, tegnet like bred som spinneren
+  ctx.strokeStyle = "rgba(227, 162, 26, 0.38)";
+  ctx.lineWidth = Math.max(1, plan.D * s);
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.beginPath();
+  let open = false;
+  for (const st of plan.steps) {
+    const down = st.type === "move" && (st.phase === "stripe" || st.phase === "flytt");
+    if (!down) { open = false; continue; }
+    if (!open) { ctx.moveTo(X(st.from[0]), Y(st.from[1])); open = true; }
+    ctx.lineTo(X(st.to[0]), Y(st.to[1]));
+  }
+  ctx.stroke();
+  drawRoute(ctx, plan.steps, X, Y, c.ink, true);
+}
+
+function drawCross(ctx, x, y, r, color, width) {
+  ctx.strokeStyle = color;
+  ctx.lineWidth = width;
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(x - r, y - r); ctx.lineTo(x + r, y + r);
+  ctx.moveTo(x + r, y - r); ctx.lineTo(x - r, y + r);
+  ctx.stroke();
+}
+
+function drawZones(ctx, zones, X, Y, s, c) {
+  for (const z of zones) {
+    ctx.fillStyle = "rgba(46, 122, 76, 0.09)";
+    ctx.strokeStyle = c.crop;
+    ctx.lineWidth = 1.25;
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    ctx.arc(X(z.x), Y(z.y), z.R * s, 0, 2 * Math.PI);
+    ctx.fill();
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = "rgba(46, 122, 76, 0.55)";
+    ctx.beginPath();
+    ctx.arc(X(z.x), Y(z.y), Math.max(3, z.r * s), 0, 2 * Math.PI);
+    ctx.fill();
+    ctx.fillStyle = "#fff";
+    ctx.font = `600 11px ${c.font}`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    if (z.r * s > 7) ctx.fillText(String(z.nr), X(z.x), Y(z.y));
+  }
+}
+
+function drawWeeds(ctx, weeds, X, Y, s, c, D) {
+  for (const w of weeds) {
+    const bad = w.status && w.status !== "ok";
+    if (!bad && D > 0) {
+      ctx.fillStyle = "rgba(194, 58, 46, 0.08)";
+      ctx.beginPath();
+      ctx.arc(X(w.x), Y(w.y), (D / 2) * s, 0, 2 * Math.PI);
+      ctx.fill();
+    }
+    drawCross(ctx, X(w.x), Y(w.y), 5, bad ? c.muted : c.weed, 2.25);
+    ctx.fillStyle = bad ? c.muted : c.weed;
+    ctx.font = `600 12px ${c.font}`;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "bottom";
+    ctx.fillText(bad ? `${w.nr}!` : String(w.nr), X(w.x) + 7, Y(w.y) - 3);
+  }
+}
+
+function drawP2(ctx, plan, X, Y, s, c) {
+  drawZones(ctx, plan.zones, X, Y, s, c);
+  ctx.strokeStyle = c.ink;
+  ctx.lineWidth = 1.5;
+  ctx.lineJoin = "round";
+  for (const leg of plan.legs) {
+    ctx.beginPath();
+    leg.forEach(([x, y], i) => (i ? ctx.lineTo(X(x), Y(y)) : ctx.moveTo(X(x), Y(y))));
+    ctx.stroke();
+  }
+  drawWeeds(ctx, plan.weeds, X, Y, s, c, plan.D);
+}
+
+// Når planen ikke kan lages (for eksempel et ugyldig tall), vises bare punktene
+function drawPointsOnly(ctx, X, Y, s, c) {
+  const zones = settings.p2.crops.map((p, i) => ({ x: p.x, y: p.y, r: p.r, R: p.r, nr: i + 1 }));
+  drawZones(ctx, zones, X, Y, s, c);
+  drawWeeds(ctx, settings.p2.weeds.map((w, i) => ({ ...w, nr: i + 1, status: "ok" })), X, Y, s, c, 0);
+}
+
+function mapToWorld(e) {
+  const r = els.map.getBoundingClientRect();
+  const px = e.clientX - r.left, py = e.clientY - r.top;
+  return { px, py, x: (px - view.ox) / view.s, y: (view.oy - py) / view.s };
+}
+
+function canAddByClick() {
+  return settings.program === 2 && settings.p2.click !== "none" && !run.active;
+}
+
+function renderLegend() {
+  const items = [];
+  if (settings.program === 1) {
+    items.push(["swath", "Dekket av spinneren"], ["line", "Spinneren nede"], ["dash", "Spinneren oppe"]);
+  } else {
+    items.push(["weed", "Ugress"], ["crop", "Kulturplante"], ["zone", "Sone spinneren holder seg unna"], ["line", "Rute"]);
+  }
+  items.push(["head", "Spinneren nå"]);
+  els.mapLegend.replaceChildren(...items.map(([kind, text]) => {
+    const li = document.createElement("li");
+    const m = document.createElement("span");
+    if (kind === "weed" || kind === "crop") m.className = `mark ${kind}`;
+    else if (kind === "dash") { m.className = "line"; m.style.borderTopStyle = "dashed"; }
+    else m.className = kind;
+    m.setAttribute("aria-hidden", "true");
+    li.append(m, text);
+    return li;
+  }));
+}
+
+// =========================================================================
+//  Akselerometer (GY-521 eller GY-85)
+// =========================================================================
+
+const IMU_WINDOW = 2000;                 // målinger i grafen (2 s ved 1000 Hz)
+const SERIES = [                         // farger: blå, oransje, turkis (sjekket for fargeblindhet)
+  { name: "X", color: "#2a78d6" },
+  { name: "Y", color: "#eb6834" },
+  { name: "Z", color: "#1baf7a" },
+];
+const IMU_NAMES = {
+  0x68: "GY-521 (MPU-6050)", 0x70: "GY-521 (MPU-6500)", 0x71: "GY-521 (MPU-9250)", 0x73: "GY-521 (MPU-9255)",
+  0xE5: "GY-85 (ADXL345)",
+};
+const SCALES = [0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 4];   // g, for grafen
+
+const accFormat = new Intl.NumberFormat("nb-NO", { minimumFractionDigits: 3, maximumFractionDigits: 3, signDisplay: "always" });
+const scaleFormat = new Intl.NumberFormat("nb-NO", { maximumFractionDigits: 3 });
+
+const imu = {
+  ok: false, id: 0, rate: 1000, lsb: 8192,
+  expectSeq: null,        // neste løpenummer vi venter (null = ny strøm)
+  n: 0,                   // måling nummer n siden tilkobling (teller også tapte)
+  lastArrival: 0,         // når forrige måling kom (ms, performance.now)
+  ring: [new Float32Array(IMU_WINDOW), new Float32Array(IMU_WINDOW), new Float32Array(IMU_WINDOW)],
+  ringIdx: 0, ringCount: 0,
+  scale: 0.05, hoverX: null,
+};
+
+// «IMU id hz lsb» fra Arduinoen
+function handleImuInfo(line) {
+  const [, idHex, hz, lsb] = line.trim().split(/\s+/);
+  const id = parseInt(idHex, 16) || 0;
+  imu.expectSeq = null;                  // løpenummeret starter på nytt
+  if (id) {
+    imu.ok = true;
+    imu.id = id;
+    imu.rate = Number(hz) || 1000;
+    imu.lsb = Number(lsb) || 8192;
+    const name = IMU_NAMES[id] || `akselerometer (type 0x${id.toString(16)})`;
+    setStatusEl(els.imuStatus, "ready", `${name} klar, ${imu.rate} målinger per sekund`);
+  } else {
+    imu.ok = false;
+    setStatusEl(els.imuStatus, "error", "Fant ikke akselerometeret");
+    log("Fant ikke akselerometeret. Sjekk SDA til A4, SCL til A5, VCC og GND.");
+  }
+  renderImu();
+}
+
+function hex16(s, i) {
+  const v = parseInt(s.substr(i, 4), 16);
+  return v >= 32768 ? v - 65536 : v;
+}
+
+function noteLost(count) {
+  imu.n += count;
+  if (rec.active) rec.lost += count;
+}
+
+// «A» + løpenummer + x, y, z
+function handleSample(line) {
+  const now = performance.now();
+  const seq = parseInt(line.substr(1, 2), 16);
+  if (imu.expectSeq === null) {
+    // Ny strøm (oppstart eller sensoren kom tilbake): regn ut hvor mange
+    // målinger som mangler ut fra tiden, så tidsaksen i opptaket stemmer.
+    if (imu.lastArrival && rec.active) {
+      const gap = Math.round((now - imu.lastArrival) * imu.rate / 1000) - 1;
+      if (gap > 5) noteLost(gap);
+    }
+  } else if (seq !== imu.expectSeq) {
+    noteLost((seq - imu.expectSeq + 256) % 256);
+  }
+  imu.expectSeq = (seq + 1) % 256;
+  imu.lastArrival = now;
+
+  const x = hex16(line, 3), y = hex16(line, 7), z = hex16(line, 11);
+  imu.ring[0][imu.ringIdx] = x / imu.lsb;
+  imu.ring[1][imu.ringIdx] = y / imu.lsb;
+  imu.ring[2][imu.ringIdx] = z / imu.lsb;
+  imu.ringIdx = (imu.ringIdx + 1) % IMU_WINDOW;
+  if (imu.ringCount < IMU_WINDOW) imu.ringCount++;
+
+  if (rec.active) recAdd(imu.n, x, y, z, now);
+  imu.n++;
+}
+
+function imuDisconnected() {
+  if (rec.active) {
+    recStop();
+    log("Opptaket stoppet fordi forbindelsen ble brutt. Det som er tatt opp, kan lagres.");
+  }
+  imu.ok = false;
+  imu.expectSeq = null;
+  imu.lastArrival = 0;
+  imu.ringCount = 0;
+  setStatusEl(els.imuStatus, "idle", "Akselerometeret er ikke tilkoblet");
+  renderImu();
+}
+
+// =========================================================================
+//  Opptak
+// =========================================================================
+//
+// Hver måling lagres med nummeret sitt (tapte målinger teller med, så tiden
+// stemmer), råverdiene og hva gantryen gjorde da (modus, fase, punkt, fart og
+// hvilke drivere som var på). Posisjonen kommer 25 ganger i sekundet og
+// regnes ut for hver måling ved å trekke en rett linje mellom posisjonene.
+
+const CHUNK = 16384;                     // målinger per blokk i minnet
+const EXCEL_ROWS = 1048575;              // så mange rader Excel kan vise (pluss overskriften)
+const rec = {
+  active: false, auto: false, saved: true, saving: false, chunks: [], count: 0, lost: 0,
+  startN: 0, firstN: 0, lastN: 0, firstArrival: 0, lastArrival: 0, startWall: 0,
+  ctx: [], ctxKey: "", ctxIdx: 0,
+  pt: { n: [], x: [], y: [], z: [] },
+  mmPerRev: [40, 8, 8], stepsPerRev: 1600,
+  kind: "manuell", logNr: 0, meta: null, savedName: "",
+};
+
+// Starter et opptak. auto = startet av et program. Gir true hvis det startet.
+function recStart(auto = false, meta = null) {
+  if (!auto && rec.count > 0 && !rec.saved &&
+      !confirm("Forrige opptak er ikke lagret. Vil du slette det og starte et nytt?")) return false;
+  Object.assign(rec, {
+    active: true, auto, saved: false, saving: false, chunks: [], count: 0, lost: 0,
+    startN: imu.n, firstN: 0, lastN: 0, firstArrival: 0, lastArrival: 0, startWall: 0,
+    ctx: [], ctxKey: "", ctxIdx: 0,
+    pt: { n: [], x: [], y: [], z: [] },
+    mmPerRev: AXES.map((a) => settings.mmPerRev[a]), stepsPerRev: state.stepsPerRev,
+    kind: meta ? KIND_MODE[meta.kind] : "manuell", logNr: meta ? meta.logNr : 0, meta, savedName: "",
+  });
+  refreshCtx();
+  if (state.havePos) recAddPosition(state.pos);
+  els.rec.blur();
+  renderImu();
+  return true;
+}
+
+function recStop() {
+  if (!rec.active) return;
+  rec.active = false;
+  if (rec.logNr) updateRunLog(rec.logNr, { samples: rec.count, lost: rec.lost });
+  els.rec.blur();
+  renderImu();
+}
+
+function refreshCtx() {
+  if (!rec.active) return;
+  const c = currentContext();
+  const key = `${c.mode}|${c.phase}|${c.nr}|${c.speed}|${c.en}`;
+  if (key === rec.ctxKey) return;
+  rec.ctxKey = key;
+  rec.ctx.push(c);
+  rec.ctxIdx = rec.ctx.length - 1;
+}
+
+function recAddPosition(p) {
+  rec.pt.n.push(imu.n - rec.startN);
+  rec.pt.x.push(p[0]);
+  rec.pt.y.push(p[1]);
+  rec.pt.z.push(p[2]);
+}
+
+function recAdd(n, x, y, z, now) {
+  let c = rec.chunks[rec.chunks.length - 1];
+  if (!c || c.len === CHUNK) {
+    c = { n: new Uint32Array(CHUNK), raw: new Int16Array(CHUNK * 3), ctx: new Uint32Array(CHUNK), len: 0 };
+    rec.chunks.push(c);
+  }
+  const i = c.len++;
+  const rel = n - rec.startN;
+  c.n[i] = rel;
+  c.raw[i * 3] = x;
+  c.raw[i * 3 + 1] = y;
+  c.raw[i * 3 + 2] = z;
+  c.ctx[i] = rec.ctxIdx;
+  if (!rec.firstArrival) {
+    rec.firstArrival = now;
+    rec.firstN = rel;
+    rec.startWall = Date.now();
+  }
+  rec.lastArrival = now;
+  rec.lastN = rel;
+  rec.count++;
+}
+
+// Samplingsfrekvensen målt med PC-ens klokke. Sensorens egen klokke kan avvike
+// rundt 1 %, så for opptak over 10 s brukes den målte verdien.
+function recRate() {
+  const span = (rec.lastArrival - rec.firstArrival) / 1000;
+  if (span < 10) return imu.rate;
+  return (rec.lastN - rec.firstN) / span;
+}
+
+function motorsText(mask) {
+  const s = AXIS_NAME.filter((_, k) => mask & (1 << k)).join("");
+  return s || "ingen";
+}
+
+const CSV_HEADER = ["tid_s", "klokkeslett", "ax_g", "ay_g", "az_g", "x_mm", "y_mm", "z_mm",
+                    "x_steg", "y_steg", "z_steg", "modus", "fase", "nr", "fart_prosent", "motorer_pa"];
+
+// Lager CSV-teksten for radene [from, to) i blokker, så PC-en ikke henger og
+// ingen målinger går tapt mens filen skrives.
+function* csvBlocks(format, from, to) {
+  const norsk = format === "no";
+  const sep = norsk ? ";" : ",";
+  const num = norsk ? (s) => s.replace(".", ",") : (s) => s;
+  const fs = recRate();
+  const lsb = imu.lsb;
+  const spm = rec.mmPerRev.map((mm) => rec.stepsPerRev / mm);
+  const pt = rec.pt;
+  const np = pt.n.length;
+  let k = 0;
+  let rows = [];
+  for (let g = from; g < to; g++) {
+    const c = rec.chunks[Math.floor(g / CHUNK)];
+    const i = g % CHUNK;
+    const r = c.n[i];
+    const t = (r - rec.firstN) / fs;
+
+    // Posisjon: rett linje mellom posisjonene før og etter målingen
+    let px = NaN, py = NaN, pz = NaN;
+    if (np) {
+      while (k + 1 < np && pt.n[k + 1] <= r) k++;
+      let j = k + 1;
+      while (j < np && pt.n[j] === pt.n[k]) j++;
+      if (pt.n[k] <= r && j < np && pt.n[j] > pt.n[k]) {
+        const f = (r - pt.n[k]) / (pt.n[j] - pt.n[k]);
+        px = pt.x[k] + f * (pt.x[j] - pt.x[k]);
+        py = pt.y[k] + f * (pt.y[j] - pt.y[k]);
+        pz = pt.z[k] + f * (pt.z[j] - pt.z[k]);
+      } else {
+        px = pt.x[k]; py = pt.y[k]; pz = pt.z[k];
+      }
+    }
+    const cx = rec.ctx[c.ctx[i]] || { mode: rec.kind, phase: "", nr: "", speed: "", en: 7 };
+    rows.push([
+      num(t.toFixed(6)),
+      num(clockText(rec.startWall + t * 1000)),
+      num((c.raw[i * 3] / lsb).toFixed(5)),
+      num((c.raw[i * 3 + 1] / lsb).toFixed(5)),
+      num((c.raw[i * 3 + 2] / lsb).toFixed(5)),
+      Number.isNaN(px) ? "" : num((px / spm[0]).toFixed(3)),
+      Number.isNaN(py) ? "" : num((py / spm[1]).toFixed(3)),
+      Number.isNaN(pz) ? "" : num((pz / spm[2]).toFixed(3)),
+      Number.isNaN(px) ? "" : Math.round(px),
+      Number.isNaN(py) ? "" : Math.round(py),
+      Number.isNaN(pz) ? "" : Math.round(pz),
+      cx.mode, cx.phase, cx.nr, cx.speed, motorsText(cx.en),
+    ].join(sep));
+    if (rows.length === 10000) {
+      yield rows.join("\r\n") + "\r\n";
+      rows = [];
+    }
+  }
+  if (rows.length) yield rows.join("\r\n") + "\r\n";
+}
+
+function csvHeader(format) {
+  return CSV_HEADER.join(format === "no" ? ";" : ",") + "\r\n";
+}
+
+async function writeCsv(writable, format, from, to) {
+  await writable.write(csvHeader(format));
+  for (const block of csvBlocks(format, from, to)) await writable.write(block);
+}
+
+function csvBaseName() {
+  const stamp = dateStamp(rec.startWall || Date.now());
+  const m = rec.meta;
+  if (!m) return `gantry_manuell_${stamp}`;
+  const o = m.options;
+  if (m.kind === 1) {
+    return `gantry_P1_D${fmtMax2.format(o.D).replace(",", "-")}_${Math.round(o.area.x)}x${Math.round(o.area.y)}_fart${Math.round(o.pct)}_${stamp}`;
+  }
+  return `gantry_P2_${m.plan.visits}punkt_fart${Math.round(o.pct)}_${stamp}`;
+}
+
+function downloadText(parts, name, type) {
+  const blob = new Blob(parts, { type });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+
+// Lagrer opptaket. split = flere filer med høyst 1 048 575 rader hver (for Excel).
+async function saveCsv(split = false) {
+  if (rec.active || !rec.count || rec.saving) return;
+  const format = els.csvFormat.value;
+  const base = csvBaseName();
+  const parts = split ? Math.ceil(rec.count / EXCEL_ROWS) : 1;
+  const names = [];
+  rec.saving = true;
+  renderImu();
+  try {
+    if (split && window.showDirectoryPicker) {
+      const dir = await window.showDirectoryPicker({ id: "gantry-csv", mode: "readwrite" });
+      for (let p = 0; p < parts; p++) {
+        const name = `${base}_del${p + 1}.csv`;
+        const handle = await dir.getFileHandle(name, { create: true });
+        const w = await handle.createWritable();
+        await writeCsv(w, format, p * EXCEL_ROWS, Math.min(rec.count, (p + 1) * EXCEL_ROWS));
+        await w.close();
+        names.push(name);
+      }
+    } else if (!split && window.showSaveFilePicker) {
+      const handle = await window.showSaveFilePicker({
+        id: "gantry-csv", suggestedName: `${base}.csv`,
+        types: [{ description: "CSV-fil", accept: { "text/csv": [".csv"] } }],
+      });
+      const w = await handle.createWritable();
+      await writeCsv(w, format, 0, rec.count);
+      await w.close();
+      names.push(handle.name);
+    } else {
+      // Nettleseren kan ikke spørre om plassering: filen havner i Nedlastinger
+      for (let p = 0; p < parts; p++) {
+        const from = split ? p * EXCEL_ROWS : 0;
+        const to = split ? Math.min(rec.count, (p + 1) * EXCEL_ROWS) : rec.count;
+        const name = split ? `${base}_del${p + 1}.csv` : `${base}.csv`;
+        downloadText([csvHeader(format), ...csvBlocks(format, from, to)], name, "text/csv;charset=utf-8");
+        names.push(name);
+      }
+    }
+    rec.saved = true;
+    rec.savedName = names.join(", ");
+    log(`Lagret ${rec.savedName}: ${fmt0.format(rec.count)} målinger, ` +
+        (rec.lost ? `${fmt0.format(rec.lost)} tapt.` : "ingen tapt."));
+    if (rec.logNr) updateRunLog(rec.logNr, { csv: rec.savedName });
+  } catch (err) {
+    if (!(err && err.name === "AbortError")) {
+      log(`Klarte ikke å lagre CSV-filen: ${err && err.message ? err.message : err}`);
+    }
+  } finally {
+    rec.saving = false;
+    renderImu();
+  }
+}
+
+// ---------- Visning av målinger, graf og opptak ----------
+
+function renderImu() {
+  const canRecord = state.ready && imu.ok;
+  els.rec.disabled = rec.saving || (!rec.active && !canRecord);
+  els.rec.textContent = rec.active ? "Stopp opptak" : "Start opptak";
+  els.rec.classList.toggle("primary", !rec.active);
+  els.saveCsv.disabled = rec.active || rec.saving || rec.count === 0;
+  els.saveCsv.classList.toggle("attention", !rec.active && rec.count > 0 && !rec.saved);
+  els.saveParts.hidden = rec.count <= EXCEL_ROWS;
+  els.saveParts.disabled = els.saveCsv.disabled;
+  els.recStatus.hidden = !rec.active;
+  els.autoRec.checked = settings.autoRec;
+
+  if (rec.count === 0) {
+    els.recInfo.textContent = rec.active ? "Venter på målinger …" : "Ingen opptak ennå.";
+    return;
+  }
+  const seconds = (rec.lastN - rec.firstN + 1) / imu.rate;
+  const what = rec.meta ? KIND_LABEL[rec.meta.kind] : "Manuelt opptak";
+  let text = `${what}: ${fmt1.format(seconds)} s, ${fmt0.format(rec.count)} målinger, ` +
+             (rec.lost ? `${fmt0.format(rec.lost)} tapt.` : "ingen tapt.");
+  if (!rec.active && (rec.lastArrival - rec.firstArrival) >= 10000) {
+    text += ` Målt takt ${fmt1.format(recRate())} Hz.`;
+  }
+  if (!rec.active) {
+    if (rec.saving) text += " Lagrer …";
+    else if (rec.saved) text += ` Lagret som ${rec.savedName}.`;
+    else text += " Ikke lagret ennå.";
+    if (rec.count > EXCEL_ROWS) text += " Opptaket har flere rader enn Excel kan vise, så lagre i deler hvis du skal bruke Excel.";
+  }
+  els.recInfo.textContent = text;
+}
+
+// Snittet av de siste målingene for x, y og z (i g), eller null uten data
+function recentMeans(count) {
+  const n = Math.min(count, imu.ringCount);
+  if (!n) return null;
+  const m = [0, 0, 0];
+  for (let i = 1; i <= n; i++) {
+    const idx = (imu.ringIdx - i + IMU_WINDOW) % IMU_WINDOW;
+    for (let k = 0; k < 3; k++) m[k] += imu.ring[k][idx];
+  }
+  return m.map((v) => v / n);
+}
+
+// Velger en rund skala som dekker utslaget. Skalaen krymper bare når utslaget
+// har blitt mye mindre, så grafen ikke hopper fram og tilbake.
+function pickScale(maxDev) {
+  const fit = SCALES.find((s) => s >= maxDev) || SCALES[SCALES.length - 1];
+  if (fit > imu.scale || maxDev < imu.scale * 0.3) imu.scale = fit;
+  return imu.scale;
+}
+
+function drawChart() {
+  const cv = els.chart;
+  const dpr = window.devicePixelRatio || 1;
+  const w = cv.clientWidth, h = cv.clientHeight;
+  if (!w) return;
+  if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
+    cv.width = Math.round(w * dpr);
+    cv.height = Math.round(h * dpr);
+  }
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  const ink = cssVar("--ink");
+  const muted = cssVar("--muted");
+  const line = cssVar("--line");
+  const font = cssVar("--text");
+
+  const left = 30, right = 6, bottom = 18;
+  const plotW = w - left - right;
+  const bandH = (h - bottom) / 3;
+  const n = imu.ringCount;
+
+  // Nullinjer og navn på aksene
+  ctx.font = `600 13px ${font}`;
+  ctx.textBaseline = "middle";
+  for (let k = 0; k < 3; k++) {
+    const mid = k * bandH + bandH / 2;
+    ctx.strokeStyle = line;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(left, Math.round(mid) + 0.5);
+    ctx.lineTo(w - right, Math.round(mid) + 0.5);
+    ctx.stroke();
+    ctx.fillStyle = SERIES[k].color;
+    ctx.fillRect(4, mid - 2, 8, 4);
+    ctx.fillStyle = ink;
+    ctx.fillText(SERIES[k].name, 15, mid);
+  }
+  ctx.fillStyle = muted;
+  ctx.font = `12px ${font}`;
+  ctx.textBaseline = "alphabetic";
+  ctx.fillText(`−${fmtMax2.format(IMU_WINDOW / (imu.rate || 1000))} s`, left, h - 4);
+  const nowText = "nå";
+  ctx.fillText(nowText, w - right - ctx.measureText(nowText).width, h - 4);
+
+  if (!imu.ok || n < 2) {
+    ctx.fillStyle = muted;
+    ctx.font = `14px ${font}`;
+    const msg = state.ready ? "Venter på målinger fra akselerometeret …" : "Koble til Arduinoen for å se målingene.";
+    ctx.fillText(msg, left + 12, bandH * 1.5 + 5);
+    els.chartTip.hidden = true;
+    return;
+  }
+
+  // Middelverdi og største utslag i vinduet
+  const start = (imu.ringIdx - n + IMU_WINDOW) % IMU_WINDOW;
+  const means = [0, 0, 0];
+  for (let k = 0; k < 3; k++) {
+    let sum = 0;
+    for (let i = 0; i < n; i++) sum += imu.ring[k][(start + i) % IMU_WINDOW];
+    means[k] = sum / n;
+  }
+  let maxDev = 0;
+  for (let k = 0; k < 3; k++) {
+    for (let i = 0; i < n; i++) {
+      const d = Math.abs(imu.ring[k][(start + i) % IMU_WINDOW] - means[k]);
+      if (d > maxDev) maxDev = d;
+    }
+  }
+  const scale = pickScale(maxDev);
+  const note = `Tallene er snittet av siste 0,1 s. Grafen viser de siste ${fmtMax2.format(IMU_WINDOW / imu.rate)} sekundene med middelverdien trukket fra, så bare vibrasjonen synes. Skala ±${scaleFormat.format(scale)} g.`;
+  if (els.chartNote.textContent !== note) els.chartNote.textContent = note;
+
+  // Kurvene: nyeste måling helt til høyre
+  ctx.lineWidth = 1.5;
+  ctx.lineJoin = "round";
+  for (let k = 0; k < 3; k++) {
+    const mid = k * bandH + bandH / 2;
+    const half = bandH / 2 - 3;
+    ctx.strokeStyle = SERIES[k].color;
+    ctx.beginPath();
+    for (let i = 0; i < n; i++) {
+      const v = imu.ring[k][(start + i) % IMU_WINDOW] - means[k];
+      const x = left + plotW * (IMU_WINDOW - n + i) / (IMU_WINDOW - 1);
+      const y = mid - Math.max(-1, Math.min(1, v / scale)) * half;
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  }
+
+  // Trådkors og verdier der musen peker
+  if (imu.hoverX !== null && imu.hoverX >= left && imu.hoverX <= w - right) {
+    const pos = Math.round((imu.hoverX - left) / plotW * (IMU_WINDOW - 1)) - (IMU_WINDOW - n);
+    if (pos >= 0 && pos < n) {
+      const x = left + plotW * (IMU_WINDOW - n + pos) / (IMU_WINDOW - 1);
+      ctx.strokeStyle = ink;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(Math.round(x) + 0.5, 0);
+      ctx.lineTo(Math.round(x) + 0.5, h - bottom);
+      ctx.stroke();
+      const idx = (start + pos) % IMU_WINDOW;
+      const ago = (n - 1 - pos) / imu.rate;
+      els.chartTip.textContent = `${fmt1.format(-ago)} s:  ` +
+        SERIES.map((s, k) => `${s.name} ${accFormat.format(imu.ring[k][idx])} g`).join("   ");
+      els.chartTip.hidden = false;
+      const tipW = els.chartTip.offsetWidth;
+      els.chartTip.style.left = `${Math.min(Math.max(0, x + 12), w - tipW)}px`;
+      return;
+    }
+  }
+  els.chartTip.hidden = true;
+}
+
+// =========================================================================
+//  Kjørelogg
+// =========================================================================
+
+const RUNLOG_KEY = "gantry-v7-kjorelogg";
+let runLog = [];
+try { runLog = JSON.parse(localStorage.getItem(RUNLOG_KEY) || "[]") || []; } catch { runLog = []; }
+if (!Array.isArray(runLog)) runLog = [];
+
+function saveRunLog() {
+  try { localStorage.setItem(RUNLOG_KEY, JSON.stringify(runLog)); } catch { /* ikke plass */ }
+}
+
+function nextLogNr() {
+  return runLog.reduce((m, e) => Math.max(m, e.nr || 0), 0) + 1;
+}
+
+function addRunLog(entry) {
+  runLog.push(entry);
+  saveRunLog();
+  renderRunLog();
+}
+
+function updateRunLog(nr, patch) {
+  const e = runLog.find((x) => x.nr === nr);
+  if (!e) return;
+  Object.assign(e, patch);
+  saveRunLog();
+  renderRunLog();
+}
+
+function renderRunLog() {
+  const body = els.runlog.tBodies[0];
+  if (!runLog.length) {
+    const tr = document.createElement("tr");
+    tr.className = "empty";
+    const td = document.createElement("td");
+    td.colSpan = 10;
+    td.textContent = "Ingen kjøringer ennå. Hver gang program 1 eller 2 kjøres, kommer den her.";
+    tr.append(td);
+    body.replaceChildren(tr);
+    els.runlogSave.disabled = els.runlogClear.disabled = true;
+    return;
+  }
+  els.runlogSave.disabled = els.runlogClear.disabled = false;
+  const rows = runLog.slice().reverse().map((e) => {
+    const tr = document.createElement("tr");
+    let result = e.result === "fullført" ? "Fullført" : e.result === "feil" ? `Feil: ${e.reason}` : e.reason || "Avbrutt";
+    if (e.resends) result += ` (${e.resends} sendt på nytt)`;
+    const cells = [
+      [String(e.nr), "num-cell"],
+      [e.program, "nowrap"],
+      [`${new Date(e.start).toLocaleDateString("nb-NO")} ${clockText(e.start, false)}`, "nowrap"],
+      [durationText(e.totalMs), "num-cell"],
+      [durationText(e.activeMs), "num-cell"],
+      [lengthText(e.length), "num-cell"],
+      [`${fmt0.format(e.pct)} %`, "num-cell"],
+      [e.motors, ""],
+      [result, ""],
+      [e.csv || (e.samples ? "Ikke lagret" : "–"), "file"],
+    ];
+    for (const [text, cls] of cells) {
+      const td = document.createElement("td");
+      td.textContent = text;
+      if (cls) td.className = cls;
+      tr.append(td);
+    }
+    if (e.result !== "fullført") tr.cells[8].classList.add("bad");
+    tr.title = e.params || "";
+    return tr;
+  });
+  body.replaceChildren(...rows);
+}
+
+async function saveRunLogCsv() {
+  if (!runLog.length) return;
+  const norsk = els.csvFormat.value === "no";
+  const sep = norsk ? ";" : ",";
+  const num = (v, d) => { const s = Number(v).toFixed(d); return norsk ? s.replace(".", ",") : s; };
+  const q = (s) => `"${String(s ?? "").replace(/"/g, '""')}"`;
+  const head = ["nr", "program", "dato", "start", "slutt", "tid_s", "tid_uten_pauser_s", "pauser",
+                "strekning_mm", "fart_prosent", "motorer", "resultat", "merknad", "malinger", "tapt",
+                "sendt_pa_nytt", "odelagte_linjer", "csv_fil", "innstillinger"];
+  const lines = [head.join(sep)];
+  for (const e of runLog) {
+    lines.push([
+      e.nr, q(e.program), new Date(e.start).toLocaleDateString("nb-NO"), clockText(e.start, false), clockText(e.end, false),
+      num(e.totalMs / 1000, 1), num(e.activeMs / 1000, 1), e.pauses, num(e.length, 0), num(e.pct, 0),
+      q(e.motors), q(e.result), q(e.reason), e.samples || 0, e.lost || 0,
+      e.resends || 0, e.badLines || 0, q(e.csv), q(e.params),
+    ].join(sep));
+  }
+  const text = "﻿" + lines.join("\r\n") + "\r\n";   // BOM: Excel leser æ, ø og å riktig
+  const name = `gantry_kjorelogg_${dateStamp(Date.now())}.csv`;
+  try {
+    if (window.showSaveFilePicker) {
+      const handle = await window.showSaveFilePicker({
+        id: "gantry-csv", suggestedName: name,
+        types: [{ description: "CSV-fil", accept: { "text/csv": [".csv"] } }],
+      });
+      const w = await handle.createWritable();
+      await w.write(text);
+      await w.close();
+      log(`Lagret kjøreloggen som ${handle.name}.`);
+    } else {
+      downloadText([text], name, "text/csv;charset=utf-8");
+      log(`Lastet ned kjøreloggen som ${name}.`);
+    }
+  } catch (err) {
+    if (!(err && err.name === "AbortError")) log(`Klarte ikke å lagre kjøreloggen: ${err && err.message ? err.message : err}`);
+  }
+}
+
+// =========================================================================
+//  Oppsett: lagre og åpne (område, spinner, programmene og punktene)
+// =========================================================================
+
+function setupData() {
+  return {
+    type: "gantry-oppsett", versjon: 7,
+    area: settings.area, diameter: settings.diameter, zDown: settings.zDown, speed: settings.speed,
+    p1: settings.p1,
+    p2: { dwell: settings.p2.dwell, margin: settings.p2.margin, order: settings.p2.order,
+          cropRadius: settings.p2.cropRadius, weeds: settings.p2.weeds, crops: settings.p2.crops },
+  };
+}
+
+async function saveSetup() {
+  const text = JSON.stringify(setupData(), null, 2);
+  const name = `gantry_oppsett_${dateStamp(Date.now())}.json`;
+  try {
+    if (window.showSaveFilePicker) {
+      const handle = await window.showSaveFilePicker({
+        id: "gantry-oppsett", suggestedName: name,
+        types: [{ description: "Oppsett", accept: { "application/json": [".json"] } }],
+      });
+      const w = await handle.createWritable();
+      await w.write(text);
+      await w.close();
+      log(`Lagret oppsettet som ${handle.name}.`);
+    } else {
+      downloadText([text], name, "application/json");
+    }
+  } catch (err) {
+    if (!(err && err.name === "AbortError")) log(`Klarte ikke å lagre oppsettet: ${err && err.message ? err.message : err}`);
+  }
+}
+
+async function openSetup(file) {
+  try {
+    const data = JSON.parse(await file.text());
+    if (!data || data.type !== "gantry-oppsett") throw new Error("filen er ikke et oppsett fra denne siden");
+    const pick = { area: data.area, diameter: data.diameter, zDown: data.zDown, speed: data.speed, p1: data.p1, p2: data.p2 };
+    const weeds = cleanPoints(data.p2 && data.p2.weeds, false);
+    const crops = cleanPoints(data.p2 && data.p2.crops, true);
+    mergeDeep(settings, pick);
+    settings.p2.weeds = weeds;
+    settings.p2.crops = crops;
+    saveSettings();
+    fillInputs();
+    renderPoints();
+    planDirty();
+    log(`Åpnet ${file.name}: ${weeds.length} ugresspunkter og ${crops.length} kulturplanter.`);
+  } catch (err) {
+    log(`Klarte ikke å åpne oppsettet: ${err && err.message ? err.message : err}`);
+  }
+}
+
+// =========================================================================
+//  Punktene i program 2
+// =========================================================================
+
+function pointRow(list, i, withRadius) {
+  const p = list[i];
+  const tr = document.createElement("tr");
+  const nr = document.createElement("td");
+  nr.className = "nr";
+  nr.textContent = String(i + 1);
+  tr.append(nr);
+  const fields = withRadius ? ["x", "y", "r"] : ["x", "y"];
+  for (const f of fields) {
+    const td = document.createElement("td");
+    const wrap = document.createElement("span");
+    wrap.className = "input";
+    const inp = document.createElement("input");
+    inp.type = "number";
+    inp.step = "1";
+    if (f === "r") inp.min = "0";
+    inp.value = String(Math.round(p[f] * 10) / 10);
+    inp.setAttribute("aria-label", `${withRadius ? "Kulturplante" : "Ugress"} ${i + 1}, ${f === "r" ? "radius" : f.toUpperCase()} i mm`);
+    inp.addEventListener("input", () => {
+      const v = inp.valueAsNumber;
+      const ok = Number.isFinite(v) && (f !== "r" || v >= 0);
+      wrap.classList.toggle("invalid", !ok);
+      if (!ok) return;
+      p[f] = v;
+      saveSettings();
+      planDirty();
+    });
+    inp.addEventListener("keydown", (e) => { if (e.key === "Enter") inp.blur(); });
+    wrap.append(inp);
+    td.append(wrap);
+    tr.append(td);
+  }
+  if (!withRadius) {
+    const st = document.createElement("td");
+    st.className = "state";
+    tr.append(st);
+  }
+  const del = document.createElement("td");
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "icon-btn";
+  b.textContent = "×";
+  b.setAttribute("aria-label", `Fjern ${withRadius ? "kulturplante" : "ugress"} ${i + 1}`);
+  b.addEventListener("click", () => {
+    list.splice(i, 1);
+    saveSettings();
+    renderPoints();
+    planDirty();
+  });
+  del.append(b);
+  tr.append(del);
+  return tr;
+}
+
+function renderPoints() {
+  const fill = (table, list, withRadius, emptyText) => {
+    const body = table.tBodies[0];
+    if (!list.length) {
+      const tr = document.createElement("tr");
+      tr.className = "empty";
+      const td = document.createElement("td");
+      td.colSpan = 5;
+      td.textContent = emptyText;
+      tr.append(td);
+      body.replaceChildren(tr);
+      return;
+    }
+    body.replaceChildren(...list.map((_, i) => pointRow(list, i, withRadius)));
+  };
+  fill(els.weedTable, settings.p2.weeds, false, "Ingen ugresspunkter ennå. Klikk i kartet, skriv inn, eller kjør spinneren dit og trykk Legg til der spinneren står.");
+  fill(els.cropTable, settings.p2.crops, true, "Ingen kulturplanter.");
+  updateWeedStates();
+}
+
+// Status for hvert ugresspunkt fra siste plan
+function updateWeedStates() {
+  const plan = preview.plan && preview.plan.kind === 2 ? preview.plan : null;
+  const rows = els.weedTable.tBodies[0].rows;
+  for (let i = 0; i < rows.length; i++) {
+    const cell = rows[i].querySelector(".state");
+    if (!cell) continue;
+    const w = plan && plan.weeds[i];
+    let text = "";
+    let bad = false;
+    if (w) {
+      if (w.status !== "ok") { text = w.note; bad = true; }
+      else text = w.seq ? `${w.seq}. stopp` : "";
+    }
+    cell.textContent = text;
+    rows[i].classList.toggle("bad", bad);
+  }
+}
+
+function addPoint(kind, x, y) {
+  const r1 = (v) => Math.round(v * 10) / 10;
+  if (kind === "weed") settings.p2.weeds.push({ x: r1(x), y: r1(y) });
+  else settings.p2.crops.push({ x: r1(x), y: r1(y), r: Math.max(0, settings.p2.cropRadius) });
+  saveSettings();
+  renderPoints();
+  planDirty();
+}
+
+// =========================================================================
+//  Visning
+// =========================================================================
+
+function renderKeys() {
+  const d = directions();
+  const pressed = new Set([...state.held, ...state.pointerHeld]);
+  for (const el of els.keys) {
+    const code = el.dataset.code;
+    const [axis, sign] = KEYMAP[code];
+    const commanded = jogAllowed() && pressed.has(code) && d[axis] === sign;
+    el.classList.toggle("on", commanded);
+    el.classList.toggle("pressed", pressed.has(code) && !commanded);
+    el.disabled = run.active;
+  }
+  for (const axis of AXES) {
+    els.axis[axis].classList.toggle("moving", state.ready && (run.active ? state.fwState === "M" : d[axis] !== 0));
+  }
+  els.jogHint.textContent = run.active
+    ? "Manuell kjøring er stengt mens programmet kjører."
+    : "Hold inne en tast for å kjøre. Når du slipper, bremser aksen ned og stopper.";
+}
+
+function renderSpeed() {
+  for (const el of els.levels) {
+    el.setAttribute("aria-checked", String(LEVEL_PERCENT[Number(el.dataset.level)] === settings.jogPct));
+  }
+  if (document.activeElement !== els.jogPct) els.jogPct.value = String(settings.jogPct);
+}
+
+function showPositions() {
+  const mm = posMm();
+  AXES.forEach((a, k) => {
+    els.pos[a].textContent = state.havePos ? fmt1.format(mm[k]) : "–";
+    els.steps[a].textContent = state.havePos ? `${fmt0.format(state.pos[k])} steg` : "";
+    const on = (state.enMask & (1 << k)) !== 0;
+    els.en[a].textContent = state.ready ? (on ? "motor på" : "motor av") : "";
+    els.en[a].classList.toggle("off", state.ready && !on);
+  });
+}
+
+function renderZero() {
+  els.zero.disabled = !state.ready || run.active || state.fwState !== "I";
+  els.zeroNote.textContent = state.zeroed
+    ? `Nullstilt kl. ${clockText(state.zeroedAt, false)}. Programmene regner fra dette punktet.`
+    : "Kjør spinneren til startpunktet med Z i kjørehøyde, og trykk Nullstill her.";
+}
+
+function renderTabs() {
+  const p = settings.program;
+  els.tab1.setAttribute("aria-selected", String(p === 1));
+  els.tab2.setAttribute("aria-selected", String(p === 2));
+  els.tab1.disabled = els.tab2.disabled = run.active;
+  els.p1Panel.hidden = p !== 1;
+  els.p2Panel.hidden = p !== 2;
+  els.map.classList.toggle("no-add", !canAddByClick());
+  renderLegend();
+}
+
+function renderPlan() {
+  const plan = preview.plan, est = preview.est;
+  const items = [];
+  const note = [];
+  if (plan && plan.kind === 1) {
+    items.push(["Striper", `${plan.stripes}`]);
+    items.push(["Avstand mellom stripene", plan.stripes > 1 ? `${fmt1.format(plan.spacing)} mm` : "–"]);
+    items.push(["Strekning", lengthText(est.length)]);
+    items.push(["Med spinneren nede", lengthText(est.down)]);
+    items.push(["Beregnet tid", durationText(est.seconds * 1000, 0)]);
+    const axis = plan.along === 1 ? "Y" : "X";
+    const across = plan.along === 1 ? "X" : "Y";
+    const half = Math.abs(plan.inset - plan.D / 2) < 1e-6 ? " (halve spinneren)" : "";
+    els.p1Explain.textContent =
+      `Første stripe ligger ${fmt1.format(plan.inset)} mm inn fra kanten i ${across}-retning${half}, og stripene går langs ${axis}. ` +
+      (plan.overhang > 0
+        ? `I enden av stripene går midten av spinneren helt ut til kanten, så den stikker ${fmt1.format(plan.overhang)} mm utenfor området.`
+        : "Hele spinneren holder seg innenfor området, men hjørnene og litt av kantene i enden av stripene blir ikke dekket.");
+  } else if (plan && plan.kind === 2) {
+    const n = settings.p2.weeds.length;
+    items.push(["Ugresspunkter", `${plan.visits} av ${n}`]);
+    items.push(["Strekning", lengthText(est.length)]);
+    items.push(["Beregnet tid", plan.visits ? durationText(est.seconds * 1000, 0) : "–"]);
+    const skipped = plan.weeds.filter((w) => w.status !== "ok");
+    if (skipped.length) note.push(`Hoppes over: ${skipped.map((w) => `${w.nr} (${w.note.toLowerCase()})`).join(", ")}.`);
+    if (!n) note.push("Legg til ugresspunkter for å se ruten.");
+  }
+  els.planSum.replaceChildren(...items.map(([dt, dd]) => {
+    const div = document.createElement("div");
+    const a = document.createElement("dt");
+    a.textContent = dt;
+    const b = document.createElement("dd");
+    b.textContent = dd;
+    div.append(a, b);
+    return div;
+  }));
+  const bad = preview.errors.length > 0;
+  els.planNote.textContent = bad ? preview.errors.join(" ") : note.join(" ");
+  els.planNote.classList.toggle("bad", bad || note.some((t) => t.startsWith("Hoppes")));
+  if (!(plan && plan.kind === 1)) els.p1Explain.textContent = "";
+}
+
+function runTimes() {
+  if (!run.startWall) return null;
+  const end = run.active ? Date.now() : run.endWall;
+  const total = end - run.startWall;
+  const paused = run.pausedMs + (run.active && run.status === "paused" && run.pauseStart ? end - run.pauseStart : 0);
+  return { total, active: total - paused };
+}
+
+function progressText() {
+  if (!run.steps.length) return { text: "–", frac: 0 };
+  const frac = run.totalLen > 0 ? Math.min(1, run.doneLen / run.totalLen) : run.done / run.steps.length;
+  const pct = `${fmt0.format(frac * 100)} %`;
+  const s = run.active ? currentStep() : null;
+  if (run.kind === 1 && run.plan.stripes) {
+    const k = s && s.seq ? s.seq : run.active ? 0 : run.plan.stripes;
+    return { text: k ? `Stripe ${k} av ${run.plan.stripes}, ${pct}` : pct, frac };
+  }
+  if (run.kind === 2 && run.plan.visits) {
+    const k = s && s.seq ? s.seq : 0;
+    return { text: k ? `Punkt ${k} av ${run.plan.visits}, ${pct}` : pct, frac };
+  }
+  return { text: pct, frac };
+}
+
+const STATUS_TEXT = {
+  idle: "Ikke startet", running: "Kjører", paused: "Pause", aborting: "Stopper …",
+  done: "Fullført", aborted: "Avbrutt", error: "Stoppet på grunn av feil",
+};
+
+function renderRun() {
+  const kind = settings.program;
+  const why = run.active ? "" : startBlocker(kind) || (preview.errors.length ? preview.errors[0] : "") ||
+    (kind === 2 && preview.plan && !preview.plan.visits ? "Legg til ugresspunkter som kan nås." : "");
+  els.runStart.textContent = `Start program ${kind}`;
+  els.runStart.disabled = run.active || !!why;
+  els.runPause.disabled = !run.active || run.status === "aborting";
+  els.runPause.textContent = run.status === "paused" ? "Fortsett" : "Pause";
+  els.runPause.classList.toggle("primary", run.status === "paused");
+  els.runAbort.disabled = !run.active || run.status === "aborting";
+  els.goHome.disabled = !!startBlocker("hjem");
+  els.weedHere.disabled = els.cropHere.disabled = !(state.ready && state.havePos && state.zeroed);
+  els.calPlus.disabled = els.calMinus.disabled = !!startBlocker("kal");
+
+  const label = run.startWall ? `${run.label}: ` : "";
+  els.runStatus.textContent = run.startWall ? `${label}${STATUS_TEXT[run.status]}` : STATUS_TEXT.idle;
+  const t = runTimes();
+  els.runTime.textContent = t ? durationText(t.total) : "–";
+  els.runActive.textContent = t ? durationText(t.active) : "–";
+  const p = run.startWall ? progressText() : { text: "–", frac: 0 };
+  els.runProgress.textContent = p.text;
+  els.runBar.style.width = `${(p.frac * 100).toFixed(1)}%`;
+
+  let note = "";
+  let bad = false;
+  if (run.active) {
+    note = run.status === "paused"
+      ? "Pause. Trykk Fortsett for å kjøre videre fra samme sted, eller Avbryt for å stoppe."
+      : "Hold siden åpen mens programmet kjører. Mellomrom eller Esc gir pause.";
+    if (run.resends) {
+      note += ` ${run.resends} ${run.resends === 1 ? "kommando" : "kommandoer"} er sendt på nytt på grunn av støy.`;
+    }
+  } else if (run.startWall && run.status !== "done") {
+    note = state.zeroed
+      ? `${run.reason}. Trykk Kjør til nullpunktet før neste kjøring.`
+      : `${run.reason}. Kjør spinneren til startpunktet og trykk Nullstill her før neste kjøring.`;
+    bad = true;
+  } else if (why) {
+    note = why;
+  } else if (preview.est) {
+    note = `Klar. Beregnet tid ${durationText(preview.est.seconds * 1000, 0)}.`;
+  }
+  els.runNote.textContent = note;
+  els.runNote.classList.toggle("bad", bad);
+}
+
+function renderSettings() {
+  AXES.forEach((a, k) => {
+    const mm = settings.mmPerRev[a];
+    const lim = mm > 0 ? limitsMm()[k] : null;
+    els.derived[a].textContent = lim
+      ? `${fmtMax2.format(state.stepsPerRev / mm)} steg/mm, toppfart ${fmt0.format(lim.v)} mm/s`
+      : "";
+    els.enMode[a].value = settings.enable[a];
+  });
+  const ok = settings.mechConfirmed;
+  setStatusEl(els.settingsStatus, ok ? "ready" : "error", ok ? "Mm per omdreining er bekreftet" : "Mm per omdreining må bekreftes");
+  els.mechConfirm.disabled = ok;
+  els.mechConfirm.textContent = ok ? "Bekreftet" : "Bekreft verdiene";
+  els.mechNote.hidden = ok;
+}
+
+function render() {
+  els.connect.textContent = state.connected ? "Koble fra" : "Koble til Arduino";
+  els.connect.classList.toggle("primary", !state.connected);
+  els.stop.disabled = !state.ready;
+  els.stop.firstChild.textContent = run.active ? "Pause " : "Stopp ";
+  renderKeys();
+  renderSpeed();
+  showPositions();
+  renderZero();
+  renderTabs();
+  renderRun();
+  renderImu();
+  renderSettings();
+  mapDirty = true;
+}
+
+// =========================================================================
+//  Skjemaene
+// =========================================================================
+
+function fillInputs() {
+  for (const inp of document.querySelectorAll("input[data-key]")) {
+    const v = getKey(inp.dataset.key);
+    inp.value = String(v);
+    inp.closest(".input")?.classList.remove("invalid");
+  }
+  for (const r of document.querySelectorAll('input[name="p1-dir"]')) r.checked = r.value === settings.p1.dir;
+  for (const r of document.querySelectorAll('input[name="p2-order"]')) r.checked = r.value === settings.p2.order;
+  for (const r of document.querySelectorAll('input[name="click-mode"]')) r.checked = r.value === settings.p2.click;
+  els.p1Inside.checked = settings.p1.inside;
+  els.autoRec.checked = settings.autoRec;
+  els.csvFormat.value = settings.csvFormat;
+  els.calRevs.value = String(settings.calRevs);
+}
+
+function bindNumber(inp) {
+  const key = inp.dataset.key;
+  inp.addEventListener("input", () => {
+    const v = inp.valueAsNumber;
+    const min = inp.min === "" ? -Infinity : Number(inp.min);
+    const max = inp.max === "" ? Infinity : Number(inp.max);
+    const ok = Number.isFinite(v) && v >= min && v <= max;
+    inp.closest(".input")?.classList.toggle("invalid", !ok);
+    if (!ok) return;
+    setKey(key, v);
+    if (key.startsWith("mmPerRev.")) {
+      settings.mechConfirmed = false;
+      saveSettings();
+      renderSettings();
+    }
+    if (key === "enableDelay") sendEnable();
+    planDirty();
+    render();
+  });
+  inp.addEventListener("keydown", (e) => { if (e.key === "Enter") inp.blur(); });
+}
+
+// =========================================================================
+//  Tastatur, mus og fokus
+// =========================================================================
+
+function typingIn(target) {
+  return target instanceof HTMLElement &&
+    (target.isContentEditable || target.matches("input:not([type=radio]):not([type=checkbox]), select, textarea"));
+}
+
+window.addEventListener("keydown", (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;   // la snarveier som Ctrl+R være i fred
+  if (e.code === "Escape") {                        // Esc virker alltid, også i et tekstfelt
+    e.preventDefault();
+    stopPressed();
+    return;
+  }
+  if (typingIn(e.target)) return;
+  if (e.code === "Space") {
+    e.preventDefault();
+    stopPressed();
+    return;
+  }
+  if (e.code in SPEED_KEYS) {
+    setJogPct(LEVEL_PERCENT[SPEED_KEYS[e.code]]);
+    return;
+  }
+  if (e.code in KEYMAP) {
+    e.preventDefault();                      // ikke rull siden med piltastene
+    if (e.repeat || state.held.has(e.code) || run.active) return;
+    state.held.add(e.code);
+    updateJog();
+  }
+});
+
+window.addEventListener("keyup", (e) => {
+  if (e.code === "Space" && !typingIn(e.target)) e.preventDefault();   // ikke «klikk» en knapp som har fokus
+  if (e.code in KEYMAP && state.held.delete(e.code)) updateJog();
+});
+
+// Mister vinduet fokus, får siden ikke vite om taster slippes. Da stopper manuell
+// kjøring. Et program fortsetter (Arduinoen får livstegn så lenge siden er åpen).
+window.addEventListener("blur", () => {
+  if (!run.active) {
+    releaseKeys(state.held.size > 0 || state.pointerHeld.size > 0);
+    if (state.ready) els.focusNote.hidden = false;
+  }
+});
+window.addEventListener("focus", () => { els.focusNote.hidden = true; });
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden && !run.active) releaseKeys(state.held.size > 0 || state.pointerHeld.size > 0);
+});
+
+function bindKeys() {
+  for (const el of els.keys) {
+    const code = el.dataset.code;
+    el.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || run.active) return;
+      e.preventDefault();
+      el.setPointerCapture(e.pointerId);
+      state.pointerHeld.add(code);
+      updateJog();
+    });
+    const release = () => { if (state.pointerHeld.delete(code)) updateJog(); };
+    el.addEventListener("pointerup", release);
+    el.addEventListener("pointercancel", release);
+    el.addEventListener("lostpointercapture", release);
+    el.addEventListener("contextmenu", (e) => e.preventDefault());
+  }
+}
+
+// =========================================================================
+//  Oppstart
+// =========================================================================
+
+function collectElements() {
+  Object.assign(els, {
+    status: $("status"), connect: $("connect"), stop: $("stop"), zero: $("zero"), zeroNote: $("zero-note"),
+    focusNote: $("focus-note"), mechNote: $("mech-note"), log: $("log"), jogPct: $("jog-pct"), jogHint: $("jog-hint"),
+    keys: [...document.querySelectorAll(".key")],
+    levels: [...document.querySelectorAll(".level")],
+    axis: { x: $("axis-x"), y: $("axis-y"), z: $("axis-z") },
+    pos: { x: $("pos-x"), y: $("pos-y"), z: $("pos-z") },
+    steps: { x: $("steps-x"), y: $("steps-y"), z: $("steps-z") },
+    en: { x: $("en-x"), y: $("en-y"), z: $("en-z") },
+    tab1: $("tab-p1"), tab2: $("tab-p2"), p1Panel: $("p1-panel"), p2Panel: $("p2-panel"),
+    p1Inside: $("p1-inside"), p1Explain: $("p1-explain"),
+    weedTable: $("weed-table"), cropTable: $("crop-table"),
+    weedAdd: $("weed-add"), weedHere: $("weed-here"), cropAdd: $("crop-add"), cropHere: $("crop-here"),
+    setupSave: $("setup-save"), setupOpen: $("setup-open"), setupFile: $("setup-file"), pointsClear: $("points-clear"),
+    map: $("map"), mapTip: $("map-tip"), mapLegend: $("map-legend"), planSum: $("plan-sum"), planNote: $("plan-note"),
+    runStart: $("run-start"), runPause: $("run-pause"), runAbort: $("run-abort"), goHome: $("go-home"),
+    runStatus: $("run-status"), runTime: $("run-time"), runActive: $("run-active"), runProgress: $("run-progress"),
+    runBar: $("run-bar"), runNote: $("run-note"),
+    imuStatus: $("imu-status"), acc: [$("acc-x"), $("acc-y"), $("acc-z")],
+    chart: $("chart"), chartTip: $("chart-tip"), chartNote: $("chart-note"),
+    autoRec: $("auto-rec"), rec: $("rec"), saveCsv: $("save-csv"), saveParts: $("save-parts"),
+    csvFormat: $("csv-format"), recStatus: $("rec-status"), recInfo: $("rec-info"),
+    runlog: $("runlog"), runlogSave: $("runlog-save"), runlogClear: $("runlog-clear"),
+    settings: $("settings"), settingsStatus: $("settings-status"), mechConfirm: $("mech-confirm"),
+    derived: { x: $("derived-x"), y: $("derived-y"), z: $("derived-z") },
+    enMode: { x: $("en-mode-x"), y: $("en-mode-y"), z: $("en-mode-z") },
+    calAxis: $("cal-axis"), calRevs: $("cal-revs"), calPlus: $("cal-plus"), calMinus: $("cal-minus"),
+    calMeasured: $("cal-measured"), calApply: $("cal-apply"), calNote: $("cal-note"),
+  });
+}
+
+function bindEvents() {
+  bindKeys();
+  for (const inp of document.querySelectorAll("input[data-key]")) bindNumber(inp);
+  for (const el of els.levels) el.addEventListener("click", () => setJogPct(LEVEL_PERCENT[Number(el.dataset.level)]));
+  els.jogPct.addEventListener("input", () => {
+    const v = els.jogPct.valueAsNumber;
+    const ok = Number.isFinite(v) && v >= 1 && v <= 100;
+    els.jogPct.closest(".input").classList.toggle("invalid", !ok);
+    if (ok) setJogPct(v);
+  });
+  els.jogPct.addEventListener("keydown", (e) => { if (e.key === "Enter") els.jogPct.blur(); });
+  els.jogPct.addEventListener("blur", renderSpeed);
+
+  els.connect.addEventListener("click", () => (state.connected ? disconnect() : connect()));
+  els.stop.addEventListener("click", stopPressed);
+  els.zero.addEventListener("click", zeroHere);
+
+  els.tab1.addEventListener("click", () => { settings.program = 1; saveSettings(); renderTabs(); planDirty(); renderRun(); });
+  els.tab2.addEventListener("click", () => { settings.program = 2; saveSettings(); renderTabs(); planDirty(); renderRun(); });
+  for (const r of document.querySelectorAll('input[name="p1-dir"]')) {
+    r.addEventListener("change", () => { settings.p1.dir = r.value; saveSettings(); planDirty(); });
+  }
+  for (const r of document.querySelectorAll('input[name="p2-order"]')) {
+    r.addEventListener("change", () => { settings.p2.order = r.value; saveSettings(); planDirty(); });
+  }
+  for (const r of document.querySelectorAll('input[name="click-mode"]')) {
+    r.addEventListener("change", () => { settings.p2.click = r.value; saveSettings(); renderTabs(); });
+  }
+  els.p1Inside.addEventListener("change", () => { settings.p1.inside = els.p1Inside.checked; saveSettings(); planDirty(); });
+
+  const centre = () => [settings.area.x / 2, settings.area.y / 2];
+  const focusLast = (table) => {
+    const rows = table.tBodies[0].rows;
+    rows[rows.length - 1]?.querySelector("input")?.select();
+  };
+  els.weedAdd.addEventListener("click", () => { addPoint("weed", ...centre()); focusLast(els.weedTable); });
+  els.cropAdd.addEventListener("click", () => { addPoint("crop", ...centre()); focusLast(els.cropTable); });
+  els.weedHere.addEventListener("click", () => { const p = posMm(); addPoint("weed", p[0], p[1]); });
+  els.cropHere.addEventListener("click", () => { const p = posMm(); addPoint("crop", p[0], p[1]); });
+  els.pointsClear.addEventListener("click", () => {
+    if (!settings.p2.weeds.length && !settings.p2.crops.length) return;
+    if (!confirm("Fjerne alle ugresspunkter og kulturplanter?")) return;
+    settings.p2.weeds = [];
+    settings.p2.crops = [];
+    saveSettings();
+    renderPoints();
+    planDirty();
+  });
+  els.setupSave.addEventListener("click", saveSetup);
+  els.setupOpen.addEventListener("click", () => els.setupFile.click());
+  els.setupFile.addEventListener("change", () => {
+    const f = els.setupFile.files[0];
+    if (f) openSetup(f);
+    els.setupFile.value = "";
+  });
+
+  els.map.addEventListener("pointermove", (e) => {
+    const w = mapToWorld(e);
+    const add = canAddByClick() ? (settings.p2.click === "weed" ? ", klikk for ugress" : ", klikk for kulturplante") : "";
+    els.mapTip.textContent = `X ${fmt0.format(w.x)}, Y ${fmt0.format(w.y)} mm${add}`;
+    els.mapTip.hidden = false;
+    const tw = els.mapTip.offsetWidth;
+    els.mapTip.style.left = `${Math.min(w.px + 14, els.map.clientWidth - tw)}px`;
+    els.mapTip.style.top = `${Math.max(0, w.py - 30)}px`;
+  });
+  els.map.addEventListener("pointerleave", () => { els.mapTip.hidden = true; });
+  els.map.addEventListener("click", (e) => {
+    if (!canAddByClick()) return;
+    const w = mapToWorld(e);
+    addPoint(settings.p2.click, w.x, w.y);
+  });
+
+  els.runStart.addEventListener("click", () => startProgram(settings.program));
+  els.runPause.addEventListener("click", () => (run.status === "paused" ? resumeRun() : pauseRun()));
+  els.runAbort.addEventListener("click", () => abortRun());
+  els.goHome.addEventListener("click", startHome);
+
+  els.autoRec.addEventListener("change", () => { settings.autoRec = els.autoRec.checked; saveSettings(); });
+  els.rec.addEventListener("click", () => (rec.active ? recStop() : recStart(false, null)));
+  els.saveCsv.addEventListener("click", () => saveCsv(false));
+  els.saveParts.addEventListener("click", () => saveCsv(true));
+  els.csvFormat.addEventListener("change", () => { settings.csvFormat = els.csvFormat.value; saveSettings(); els.csvFormat.blur(); });
+
+  els.runlogSave.addEventListener("click", saveRunLogCsv);
+  els.runlogClear.addEventListener("click", () => {
+    if (!confirm("Slette hele kjøreloggen?")) return;
+    runLog = [];
+    saveRunLog();
+    renderRunLog();
+  });
+
+  els.mechConfirm.addEventListener("click", () => {
+    settings.mechConfirmed = true;
+    saveSettings();
+    log(`Mm per omdreining bekreftet: X ${fmtMax2.format(settings.mmPerRev.x)}, Y ${fmtMax2.format(settings.mmPerRev.y)}, Z ${fmtMax2.format(settings.mmPerRev.z)}.`);
+    render();
+  });
+  $("mech-link").addEventListener("click", () => { els.settings.open = true; });
+  for (const a of AXES) {
+    els.enMode[a].addEventListener("change", () => { settings.enable[a] = els.enMode[a].value; saveSettings(); sendEnable(); });
+  }
+  els.calRevs.addEventListener("input", () => {
+    const v = els.calRevs.valueAsNumber;
+    if (Number.isFinite(v) && v > 0) { settings.calRevs = v; saveSettings(); }
+  });
+  els.calPlus.addEventListener("click", () => startCalibration(1));
+  els.calMinus.addEventListener("click", () => startCalibration(-1));
+  els.calApply.addEventListener("click", () => {
+    const k = Number(els.calAxis.value);
+    const revs = els.calRevs.valueAsNumber;
+    const measured = els.calMeasured.valueAsNumber;
+    if (!(revs > 0) || !(measured > 0)) {
+      els.calNote.textContent = "Skriv inn antall omdreininger og avstanden du målte.";
+      return;
+    }
+    const mm = Math.round((measured / revs) * 1000) / 1000;
+    settings.mmPerRev[AXES[k]] = mm;
+    settings.mechConfirmed = false;
+    saveSettings();
+    fillInputs();
+    els.calNote.textContent = `${AXIS_NAME[k]}: ${fmtMax2.format(measured)} mm på ${fmtMax2.format(revs)} omdreininger gir ${fmtMax2.format(mm)} mm per omdreining. Trykk Bekreft verdiene når alle aksene stemmer.`;
+    planDirty();
+    render();
+  });
+
+  els.chart.addEventListener("pointermove", (e) => { imu.hoverX = e.clientX - els.chart.getBoundingClientRect().left; });
+  els.chart.addEventListener("pointerleave", () => { imu.hoverX = null; });
+
+  window.addEventListener("resize", () => { mapDirty = true; });
+  window.addEventListener("beforeunload", (e) => {
+    if (run.active || (rec.count > 0 && !rec.saved)) { e.preventDefault(); e.returnValue = ""; }
+  });
+}
+
+let lastNumbersAt = 0, lastInfoAt = 0, lastChartAt = 0, lastMapAt = 0;
+function frame(time) {
+  if (time - lastChartAt > 33) { lastChartAt = time; drawChart(); }
+  if (mapDirty && time - lastMapAt > 50) { lastMapAt = time; drawMap(); }
+  if (time - lastNumbersAt > 100) {
+    lastNumbersAt = time;
+    const m = imu.ok ? recentMeans(Math.max(1, Math.round(imu.rate / 10))) : null;   // snitt av siste 0,1 s: rolige tall
+    for (let k = 0; k < 3; k++) els.acc[k].textContent = m ? accFormat.format(m[k]) : "–";
+  }
+  if (time - lastInfoAt > 200) {
+    lastInfoAt = time;
+    if (rec.active) renderImu();
+    if (run.active) renderKeys();
+    renderRun();
+    renderZero();
+  }
+  requestAnimationFrame(frame);
+}
+
+collectElements();
+fillInputs();
+bindEvents();
+renderPoints();
+renderRunLog();
+if (!settings.mechConfirmed) els.settings.open = true;
+
+if (!("serial" in navigator)) {
+  els.connect.disabled = true;
+  setStatusEl(els.status, "error", "Nettleseren støttes ikke");
+  log("Denne nettleseren kan ikke koble til USB-porten. Åpne filen i Chrome eller Edge.");
+} else {
+  navigator.serial.addEventListener("disconnect", (e) => {
+    if (state.connected && e.target === state.port) lostConnection();
+  });
+}
+
+replan();
+render();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
